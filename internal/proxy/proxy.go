@@ -91,7 +91,7 @@ type attempt struct {
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b, err := p.pool.Pick(nil)
 	if err != nil {
-		WriteError(w, http.StatusServiceUnavailable, "no healthy backend")
+		WriteError(w, r, http.StatusServiceUnavailable, "no healthy backend")
 		return
 	}
 	a := &attempt{backend: b}
@@ -114,7 +114,7 @@ func rewrite(pr *httputil.ProxyRequest) {
 
 func handleError(w http.ResponseWriter, r *http.Request, err error) {
 	status, msg := classify(r, err)
-	WriteError(w, status, msg)
+	WriteError(w, r, status, msg)
 }
 
 // classify maps a failed round trip to a status. The order matters: a dial
@@ -137,10 +137,15 @@ func classify(r *http.Request, err error) (int, string) {
 	}
 }
 
-// WriteError sends a JSON error body with status.
-func WriteError(w http.ResponseWriter, status int, msg string) {
+// WriteError sends a JSON error body with status. It includes the request ID,
+// so a client can quote it when reporting a problem.
+func WriteError(w http.ResponseWriter, r *http.Request, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	body := map[string]string{"error": msg}
+	if id := RequestIDFrom(r.Context()); id != "" {
+		body["request_id"] = id
+	}
+	_ = json.NewEncoder(w).Encode(body)
 }
