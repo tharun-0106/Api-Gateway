@@ -58,8 +58,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: make up
+      - name: Create a customer and an API key through the admin API
+        run: |
+          token=$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2-)
+          customer=$(curl -fsS -H "Authorization: Bearer $token" \
+            -d '{"name":"ci","plan":"pro"}' http://127.0.0.1:9091/admin/customers \
+            | grep -o '"id":"[^"]*"' | cut -d'"' -f4)
+          key=$(curl -fsS -X POST -H "Authorization: Bearer $token" \
+            "http://127.0.0.1:9091/admin/customers/$customer/keys" \
+            | grep -o '"key":"[^"]*"' | cut -d'"' -f4)
+          echo "::add-mask::$key"
+          echo "API_KEY=$key" >> "$GITHUB_ENV"
+      - name: A request without a key gets 401
+        run: test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/)" = 401
       # Through a gateway: the request must reach exactly one backend, with its ID.
-      - run: "curl -fsS -H 'X-Request-ID: ci-check' http://127.0.0.1:8090/"
+      - run: 'curl -fsS -H "X-API-Key: $API_KEY" -H "X-Request-ID: ci-check" http://127.0.0.1:8090/'
       - run: curl -fsS http://127.0.0.1:9091/readyz
       - name: Request reached exactly one backend
         run: |
