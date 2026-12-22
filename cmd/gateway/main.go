@@ -3,19 +3,37 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"api-gateway/internal/clock"
 	"api-gateway/internal/config"
 	"api-gateway/internal/gateway"
+	"api-gateway/internal/probe"
 )
 
 func main() {
+	healthcheck := flag.Bool("healthcheck", false, "probe /healthz on ADMIN_ADDR and exit")
+	flag.Parse()
+	if *healthcheck {
+		// The container image has no shell or curl, so Docker runs this.
+		addr := os.Getenv("ADMIN_ADDR")
+		if addr == "" {
+			addr = ":9090"
+		}
+		if err := probe.Local(addr, "/healthz", 2*time.Second); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	cfg, err := config.Load(os.Getenv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -46,5 +64,10 @@ func run(cfg config.Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
 	}
-	return gateway.New(cfg, log, clock.Real{}).Serve(ctx, public)
+	admin, err := lc.Listen(ctx, "tcp", cfg.AdminAddr)
+	if err != nil {
+		_ = public.Close()
+		return fmt.Errorf("listen on %s: %w", cfg.AdminAddr, err)
+	}
+	return gateway.New(cfg, log, clock.Real{}).Serve(ctx, public, admin)
 }

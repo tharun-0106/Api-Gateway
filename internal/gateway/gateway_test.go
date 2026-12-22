@@ -77,12 +77,12 @@ func TestServeProxiesThenStops(t *testing.T) {
 
 	cfg := testConfig(t, []string{backend.URL}, nil)
 	g := New(cfg, slog.New(slog.DiscardHandler), clock.Real{})
-	public := listen(t)
+	public, admin := listen(t), listen(t)
 	url := "http://" + public.Addr().String()
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- g.Serve(ctx, public) }()
+	go func() { done <- g.Serve(ctx, public, admin) }()
 
 	var header http.Header
 	waitFor(t, "a proxied 200", func() bool {
@@ -107,4 +107,51 @@ func TestServeProxiesThenStops(t *testing.T) {
 	if _, _, err := get(t.Context(), url); err == nil {
 		t.Fatal("server still accepts requests after stopping")
 	}
+}
+
+// running starts a gateway over backends and returns its client and admin URLs.
+// It stops when the test ends.
+func running(t *testing.T, backends []string, overrides map[string]string) (*Gateway, string, string, context.CancelFunc, <-chan error) {
+	t.Helper()
+	g := New(testConfig(t, backends, overrides), slog.New(slog.DiscardHandler), clock.Real{})
+	public, admin := listen(t), listen(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- g.Serve(ctx, public, admin) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	})
+	return g, "http://" + public.Addr().String(), "http://" + admin.Addr().String(), cancel, done
+}
+
+func TestAdminHealthz(t *testing.T) {
+	_, _, admin, _, _ := running(t, []string{"http://127.0.0.1:1"}, nil)
+	waitFor(t, "/healthz 200", func() bool {
+		code, _, err := get(t.Context(), admin+"/healthz")
+		return err == nil && code == http.StatusOK
+	})
+}
+
+func TestReadyzFollowsBackendHealth(t *testing.T) {
+	up := httptest.NewServer(demobackend.New("b").Handler())
+	defer up.Close()
+
+	// With no reachable backend the gateway runs but is not ready.
+	_, _, adminDown, _, _ := running(t, []string{"http://127.0.0.1:1"}, nil)
+	waitFor(t, "admin port up", func() bool {
+		_, _, err := get(t.Context(), adminDown+"/healthz")
+		return err == nil
+	})
+	if code, _, _ := get(t.Context(), adminDown+"/readyz"); code != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz with no healthy backend = %d, want 503", code)
+	}
+
+	_, _, adminUp, _, _ := running(t, []string{up.URL}, nil)
+	waitFor(t, "/readyz 200 once the backend is healthy", func() bool {
+		code, _, err := get(t.Context(), adminUp+"/readyz")
+		return err == nil && code == http.StatusOK
+	})
 }

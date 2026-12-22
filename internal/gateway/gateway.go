@@ -18,6 +18,9 @@ import (
 	"api-gateway/internal/proxy"
 )
 
+// The admin port only serves small local endpoints.
+const adminTimeout = 5 * time.Second
+
 // Client-facing server limits. The write timeout must outlast the backend
 // response timeout, or slow backends would be cut off as a broken connection
 // instead of getting a clear 504.
@@ -62,40 +65,64 @@ func New(cfg config.Config, log *slog.Logger, clk clock.Clock) *Gateway {
 // Handler is the client-facing handler.
 func (g *Gateway) Handler() http.Handler { return g.handler }
 
-// Serve runs health checks and serves client traffic on public until ctx ends,
-// then shuts the server down.
-func (g *Gateway) Serve(ctx context.Context, public net.Listener) error {
+// Serve runs health checks, serves client traffic on public and the admin
+// endpoints on admin until ctx ends, then shuts both servers down.
+func (g *Gateway) Serve(ctx context.Context, public, admin net.Listener) error {
 	// Health checks outlive ctx: they keep running while requests drain.
 	checkCtx, stopChecks := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopChecks()
 	go g.checker.Run(checkCtx)
 
-	srv := &http.Server{
+	errorLog := slog.NewLogLogger(g.log.Handler(), slog.LevelWarn)
+	publicSrv := &http.Server{
 		Handler:           g.handler,
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,
 		WriteTimeout:      g.cfg.BackendResponseTimeout + writeTimeoutExtra,
 		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
-		ErrorLog:          slog.NewLogLogger(g.log.Handler(), slog.LevelWarn),
+		ErrorLog:          errorLog,
 	}
-	errc := make(chan error, 1)
-	go func() { errc <- srv.Serve(public) }()
-	g.log.Info("serving client traffic", "addr", public.Addr().String())
+	adminSrv := &http.Server{
+		Handler:           g.adminHandler(),
+		ReadHeaderTimeout: adminTimeout,
+		ReadTimeout:       adminTimeout,
+		WriteTimeout:      adminTimeout,
+		IdleTimeout:       idleTimeout,
+		ErrorLog:          errorLog,
+	}
 
+	errc := make(chan error, 2)
+	go func() { errc <- serve("client", publicSrv, public) }()
+	go func() { errc <- serve("admin", adminSrv, admin) }()
+	g.log.Info("serving", "client_addr", public.Addr().String(), "admin_addr", admin.Addr().String())
+
+	var serveErr error
 	select {
-	case err := <-errc:
-		return fmt.Errorf("serve client traffic: %w", err)
+	case serveErr = <-errc: // one server failed; stop the other too
 	case <-ctx.Done():
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), g.cfg.ShutdownTimeout)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("shut down client server: %w", err)
+	shutdownErr := errors.Join(
+		wrapShutdown("client", publicSrv.Shutdown(shutdownCtx)),
+		wrapShutdown("admin", adminSrv.Shutdown(shutdownCtx)),
+	)
+	return errors.Join(serveErr, shutdownErr)
+}
+
+// serve runs srv on l. It returns nil once Shutdown has been called.
+func serve(name string, srv *http.Server, l net.Listener) error {
+	if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("serve %s traffic: %w", name, err)
 	}
-	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
-		return fmt.Errorf("serve client traffic: %w", err)
+	return nil
+}
+
+func wrapShutdown(name string, err error) error {
+	if err != nil {
+		return fmt.Errorf("shut down %s server: %w", name, err)
 	}
 	return nil
 }
