@@ -1,0 +1,8 @@
+# Local settings and secrets
+.env
+
+# Build output and local tools
+/bin/
+*.exe
+*.test
+*.out
