@@ -34,6 +34,7 @@ func New(st *store.Store, token string, clk clock.Clock, log *slog.Logger) http.
 func (a *api) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /admin/customers", a.createCustomer)
+	mux.HandleFunc("POST /admin/customers/{id}/keys", a.createKey)
 	mux.HandleFunc("/admin/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "no such admin endpoint")
 	})
