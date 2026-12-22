@@ -193,3 +193,32 @@ func TestBackendFailureUnderLoad(t *testing.T) {
 	t.Logf("load requests: %d sent, %d failed while b2 was dying; after removal: %v",
 		sent.Load(), failed.Load(), served)
 }
+
+func TestAccessLogNamesTheCustomer(t *testing.T) {
+	b := httptest.NewServer(demobackend.New("b").Handler())
+	defer b.Close()
+	logs := &lockedBuffer{}
+	g := newTestGateway(t, testConfig(t, []string{b.URL}, nil), slog.New(slog.NewJSONHandler(logs, nil)), clock.Real{})
+	public, admin := listen(t), listen(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- g.Serve(ctx, public, admin) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	}()
+
+	waitFor(t, "a proxied 200", func() bool {
+		code, err := sendWithID(t.Context(), "http://"+public.Addr().String(), "with-key")
+		return err == nil && code == http.StatusOK
+	})
+	l := logs.accessLines(t)["with-key"]
+	if l["customer_id"] != testCustomer.ID {
+		t.Fatalf("customer_id = %v, want %s", l["customer_id"], testCustomer.ID)
+	}
+	if strings.Contains(fmt.Sprint(l), testKey) {
+		t.Fatal("the access log contains the API key")
+	}
+}

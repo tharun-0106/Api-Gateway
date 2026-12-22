@@ -50,6 +50,7 @@ func Middleware(cache *Cache) func(http.Handler) http.Handler {
 				proxy.WriteError(w, r, http.StatusUnauthorized, "missing or invalid API key")
 				return
 			}
+			proxy.NoteCustomer(r.Context(), cust.ID)
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), customerKey{}, cust)))
 		})
 	}

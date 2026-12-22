@@ -41,6 +41,7 @@ func TestAccessLogLine(t *testing.T) {
 	clk := clock.NewFake(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
 	h := RequestID(AccessLog(log, clk)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clk.Advance(1500 * time.Microsecond)
+		NoteCustomer(r.Context(), "cust-1")
 		noteBackend(r.Context(), "backend2:8081", true)
 		w.WriteHeader(http.StatusTeapot)
 		_, _ = w.Write([]byte("12345"))
@@ -58,7 +59,7 @@ func TestAccessLogLine(t *testing.T) {
 	l := got[0]
 	want := map[string]any{
 		"msg": "request", "request_id": "log-id", "method": "POST", "path": "/v1/x",
-		"status": 418.0, "bytes": 5.0, "duration_ms": 1.5,
+		"customer_id": "cust-1", "status": 418.0, "bytes": 5.0, "duration_ms": 1.5,
 		"backend": "backend2:8081", "retried": true, "aborted": false,
 	}
 	for k, v := range want {
