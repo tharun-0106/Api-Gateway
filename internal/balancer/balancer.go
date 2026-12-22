@@ -94,6 +94,13 @@ func (p *Pool) SetHealthy(b *Backend, healthy bool) {
 	b.healthy = healthy
 }
 
+// Healthy reports whether b can take traffic.
+func (p *Pool) Healthy(b *Backend) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return b.healthy
+}
+
 // Status is a point-in-time view of one backend.
 type Status struct {
 	Name    string
