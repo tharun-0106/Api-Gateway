@@ -48,7 +48,7 @@ func URL(t testing.TB) string {
 	u.RawQuery = q.Encode()
 	schemaURL := u.String()
 
-	s := open(t, schemaURL)
+	s := Open(t, schemaURL)
 	m, err := s.Migrator(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -63,10 +63,11 @@ func URL(t testing.TB) string {
 // New returns a store over a fresh, migrated schema.
 func New(t testing.TB) *store.Store {
 	t.Helper()
-	return open(t, URL(t))
+	return Open(t, URL(t))
 }
 
-func open(t testing.TB, databaseURL string) *store.Store {
+// Open returns a store over databaseURL, closed when the test ends.
+func Open(t testing.TB, databaseURL string) *store.Store {
 	t.Helper()
 	s, err := store.Open(databaseURL, Timeout)
 	if err != nil {
@@ -90,6 +91,24 @@ func exec(t testing.TB, databaseURL, sql string) {
 	if _, err := conn.Exec(ctx, sql); err != nil {
 		t.Fatalf("%s: %v", sql, err)
 	}
+}
+
+// QueryInt runs a query that returns one integer, for checking table contents
+// that the store does not expose.
+func QueryInt(t testing.TB, databaseURL, sql string, args ...any) int64 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), Timeout)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("connect to test database: %v", err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	var n int64
+	if err := conn.QueryRow(ctx, sql, args...).Scan(&n); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+	return n
 }
 
 func randomHex(t testing.TB) string {
