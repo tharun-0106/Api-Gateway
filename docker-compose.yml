@@ -23,6 +23,7 @@ x-gateway: &gateway
   # Created by `make up` from .env.example, with a random ADMIN_TOKEN.
   env_file: [.env]
   depends_on:
+    migrate: { condition: service_completed_successfully }
     backend1: { condition: service_healthy }
     backend2: { condition: service_healthy }
     backend3: { condition: service_healthy }
@@ -61,6 +62,16 @@ services:
       interval: 2s
       timeout: 2s
       retries: 15
+
+  # Applies the database migrations once, then exits. Gateways wait for it.
+  migrate:
+    build:
+      context: .
+      target: migrate
+    env_file: [.env]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
 
   backend1:
     <<: *backend
