@@ -1,6 +1,11 @@
 # Works from Git Bash on Windows as well as Linux and macOS.
 
 .DEFAULT_GOAL := help
+
+GOLANGCI_VERSION := v2.16.0
+EXE := $(shell go env GOEXE)
+# The version is in the file name, so changing the pin installs the new one.
+GOLANGCI := bin/golangci-lint-$(GOLANGCI_VERSION)$(EXE)
 .PHONY: help up down test lint bench chaos
 
 help: ## List targets
@@ -15,8 +20,13 @@ down: ## Stop the stack (Postgres data is kept)
 test: ## Run all tests with the race detector
 	go test -race ./...
 
-lint: ## Vet and lint
+lint: $(GOLANGCI) ## Vet and lint
 	go vet ./...
+	$(GOLANGCI) run
+
+$(GOLANGCI):
+	GOBIN="$(CURDIR)/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION)
+	mv bin/golangci-lint$(EXE) $@
 
 bench chaos: ## Not built yet
 	@echo "make $@: not implemented yet" >&2; exit 1

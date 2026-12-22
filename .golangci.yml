@@ -1,0 +1,32 @@
+version: "2"
+
+linters:
+  # standard = errcheck, govet, ineffassign, staticcheck, unused
+  default: standard
+  enable:
+    - bodyclose     # HTTP response bodies are closed
+    - errorlint     # errors are compared with errors.Is/As, wrapped with %w
+    - forbidigo     # see settings
+    - gosec
+    - misspell
+    - modernize
+    - noctx         # network calls carry a context, so they can time out
+    - unconvert
+    - usestdlibvars
+  settings:
+    forbidigo:
+      forbid:
+        - pattern: ^panic$
+          msg: return an error instead; only main may stop the process
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [gosec]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes: [api-gateway]
