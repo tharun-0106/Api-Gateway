@@ -10,10 +10,14 @@ import (
 	"maps"
 	"net/http"
 	"sync"
+	"time"
 )
 
 // RequestIDHeader is the header the gateway forwards on every request.
 const RequestIDHeader = "X-Request-ID"
+
+// MaxSleep caps the ?sleep= delay, so a typo cannot tie up a connection for hours.
+const MaxSleep = time.Minute
 
 // Backend counts received requests by request ID. It is safe for concurrent use.
 type Backend struct {
@@ -43,7 +47,8 @@ type Received struct {
 //   - GET /healthz: 200 while the process runs
 //   - GET /received: the record of request IDs, as JSON
 //   - DELETE /received: clears the record
-//   - anything else: records the request and returns the backend's name
+//   - anything else: records the request and returns the backend's name; with
+//     ?sleep=<duration> it waits that long first, to stand in for a slow API
 func (b *Backend) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -67,6 +72,24 @@ func (b *Backend) serveRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "reading request body failed", http.StatusBadRequest)
 		return
 	}
+
+	if v := r.URL.Query().Get("sleep"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 || d > MaxSleep {
+			http.Error(w, fmt.Sprintf("sleep must be a duration from 0 to %s", MaxSleep), http.StatusBadRequest)
+			return
+		}
+		// Stop early if the caller gives up, so a slow request does not hold
+		// the server open during shutdown longer than needed.
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-r.Context().Done():
+			return
+		}
+	}
+
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = fmt.Fprintln(w, b.name)
 }

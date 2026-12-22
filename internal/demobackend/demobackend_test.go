@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func send(t *testing.T, srv *httptest.Server, method, path, requestID, body string) (int, string) {
@@ -157,6 +158,33 @@ func TestConcurrentRequests(t *testing.T) {
 	for id, n := range r.Requests {
 		if n != 2 {
 			t.Fatalf("%s arrived %d times, want 2", id, n)
+		}
+	}
+}
+
+func TestSleepDelaysResponse(t *testing.T) {
+	srv := httptest.NewServer(New("b").Handler())
+	defer srv.Close()
+
+	// Real time is the point here: this option exists to make a backend slow.
+	// 50 ms keeps the test fast while still being measurable.
+	start := time.Now()
+	code, body := send(t, srv, http.MethodGet, "/?sleep=50ms", "slow", "")
+	if code != http.StatusOK || body != "b\n" {
+		t.Fatalf("GET = %d %q, want 200 b", code, body)
+	}
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+		t.Fatalf("returned after %s, want at least 50ms", elapsed)
+	}
+}
+
+func TestSleepRejectsBadValues(t *testing.T) {
+	srv := httptest.NewServer(New("b").Handler())
+	defer srv.Close()
+
+	for _, v := range []string{"soon", "-1s", "2h"} {
+		if code, _ := send(t, srv, http.MethodGet, "/?sleep="+v, "", ""); code != http.StatusBadRequest {
+			t.Errorf("sleep=%s: status %d, want 400", v, code)
 		}
 	}
 }
