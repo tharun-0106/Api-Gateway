@@ -65,8 +65,9 @@ type Config struct {
 	PostgresTimeout        time.Duration
 	ShutdownTimeout        time.Duration
 
-	MaxBodyBytes int64
-	AuthCacheTTL time.Duration
+	MaxBodyBytes  int64
+	AuthCacheTTL  time.Duration
+	AuthCacheSize int // most keys cached at once
 }
 
 // minAdminTokenLen keeps the admin token long enough that guessing is not practical.
@@ -107,8 +108,9 @@ func Load(getenv func(string) string) (Config, error) {
 		PostgresTimeout:        r.positiveDuration("POSTGRES_TIMEOUT", 2*time.Second),
 		ShutdownTimeout:        r.positiveDuration("SHUTDOWN_TIMEOUT", 30*time.Second),
 
-		MaxBodyBytes: int64(r.positiveInt("MAX_BODY_BYTES", 10<<20)),
-		AuthCacheTTL: r.positiveDuration("AUTH_CACHE_TTL", 5*time.Second),
+		MaxBodyBytes:  int64(r.positiveInt("MAX_BODY_BYTES", 10<<20)),
+		AuthCacheTTL:  r.positiveDuration("AUTH_CACHE_TTL", 5*time.Second),
+		AuthCacheSize: r.positiveInt("AUTH_CACHE_SIZE", 100_000),
 	}
 
 	if c.AdminToken != "" && len(c.AdminToken) < minAdminTokenLen {
