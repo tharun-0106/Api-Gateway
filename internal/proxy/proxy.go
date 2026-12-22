@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"time"
 
 	"api-gateway/internal/balancer"
@@ -70,7 +71,7 @@ func New(pool *balancer.Pool, opts Options, log *slog.Logger) *Proxy {
 	}
 	p.rp = &httputil.ReverseProxy{
 		Rewrite:      rewrite,
-		Transport:    transport,
+		Transport:    &dialRetry{base: transport, pool: pool},
 		ErrorHandler: handleError,
 		ErrorLog:     slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
@@ -79,9 +80,12 @@ func New(pool *balancer.Pool, opts Options, log *slog.Logger) *Proxy {
 
 type attemptKey struct{}
 
-// attempt carries the chosen backend from ServeHTTP into Rewrite.
+// attempt carries the chosen backend from ServeHTTP into Rewrite and the
+// transport. dialRetry may switch it to a second backend once.
 type attempt struct {
 	backend *balancer.Backend
+	inURL   *url.URL // the client's URL, to rebuild the target on a retry
+	retried bool
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -103,6 +107,7 @@ func rewrite(pr *httputil.ProxyRequest) {
 		// transport fail, which becomes a 502 rather than a crash.
 		return
 	}
+	a.inURL = pr.In.URL
 	pr.SetURL(a.backend.URL)
 	pr.SetXForwarded()
 }
