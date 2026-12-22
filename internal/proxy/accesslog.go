@@ -13,8 +13,16 @@ type logInfoKey struct{}
 // logInfo collects what inner handlers learn about a request, for the access
 // log line written when it finishes.
 type logInfo struct {
-	backend string
-	retried bool
+	customer string
+	backend  string
+	retried  bool
+}
+
+// NoteCustomer records which customer sent the request, if it is being logged.
+func NoteCustomer(ctx context.Context, id string) {
+	if li, ok := ctx.Value(logInfoKey{}).(*logInfo); ok {
+		li.customer = id
+	}
 }
 
 // noteBackend records which backend served the request, if it is being logged.
@@ -52,6 +60,7 @@ func AccessLog(log *slog.Logger, clk clock.Clock) func(http.Handler) http.Handle
 					slog.String("request_id", RequestIDFrom(r.Context())),
 					slog.String("method", r.Method),
 					slog.String("path", r.URL.Path),
+					slog.String("customer_id", li.customer),
 					slog.Int("status", status),
 					slog.Int64("bytes", rec.bytes),
 					slog.Float64("duration_ms", float64(clk.Since(start).Microseconds())/1000),

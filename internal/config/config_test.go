@@ -46,6 +46,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"HealthSuccesses", c.HealthSuccesses, 2},
 		{"MaxBodyBytes", c.MaxBodyBytes, int64(10 << 20)},
 		{"AuthCacheTTL", c.AuthCacheTTL, 5 * time.Second},
+		{"AuthCacheSize", c.AuthCacheSize, 100_000},
 		{"backend count", len(c.Backends), 2},
 		{"first backend", c.Backends[0].String(), "http://backend1:8081"},
 	}

@@ -4,11 +4,16 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+
+	"api-gateway/internal/admin"
 )
 
 // adminHandler serves the endpoints on the admin port:
 //   - GET /healthz: 200 while the process runs
 //   - GET /readyz: 200 when the gateway can serve traffic, 503 otherwise
+//   - /admin/...: the admin API, which needs the admin token
+//
+// /healthz and /readyz need no token, so Docker and load balancers can call them.
 func (g *Gateway) adminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -16,6 +21,7 @@ func (g *Gateway) adminHandler() http.Handler {
 		_, _ = io.WriteString(w, "ok\n")
 	})
 	mux.HandleFunc("GET /readyz", g.serveReady)
+	mux.Handle("/admin/", admin.New(g.store, g.cfg.AdminToken, g.clk, g.log))
 	return mux
 }
 

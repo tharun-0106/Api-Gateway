@@ -19,6 +19,10 @@ COPY --from=build /out/backend /usr/local/bin/backend
 EXPOSE 8081
 ENTRYPOINT ["/usr/local/bin/backend"]
 
+FROM gcr.io/distroless/static-debian12:nonroot AS migrate
+COPY --from=build /out/migrate /usr/local/bin/migrate
+ENTRYPOINT ["/usr/local/bin/migrate"]
+
 FROM gcr.io/distroless/static-debian12:nonroot AS gateway
 COPY --from=build /out/gateway /usr/local/bin/gateway
 EXPOSE 8080 9090
