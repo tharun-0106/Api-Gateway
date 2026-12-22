@@ -11,8 +11,13 @@ GOLANGCI := bin/golangci-lint-$(GOLANGCI_VERSION)$(EXE)
 help: ## List targets
 	@grep -E '^[a-z ]+:.*## ' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/'
 
-up: ## Build and start the stack, waiting until every service is healthy
+up: .env ## Build and start the stack, waiting until every service is healthy
 	docker compose up -d --build --wait
+
+# Made once from the example, with a random admin token; never overwritten.
+.env:
+	sed "s/^ADMIN_TOKEN=.*/ADMIN_TOKEN=$$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')/" .env.example > $@
+	@echo "created .env with a random ADMIN_TOKEN"
 
 down: ## Stop the stack (Postgres data is kept)
 	docker compose down

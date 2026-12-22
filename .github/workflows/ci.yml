@@ -40,9 +40,18 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - run: docker compose up -d --build --wait
-      - run: "curl -fsS -H 'X-Request-ID: ci-check' http://127.0.0.1:8081/"
-      - run: "curl -fsS http://127.0.0.1:8081/received | grep -q '\"ci-check\":1'"
+      - run: make up
+      # Through a gateway: the request must reach exactly one backend, with its ID.
+      - run: "curl -fsS -H 'X-Request-ID: ci-check' http://127.0.0.1:8090/"
+      - run: curl -fsS http://127.0.0.1:9091/readyz
+      - name: Request reached exactly one backend
+        run: |
+          total=0
+          for port in 8081 8082 8083; do
+            n=$(curl -fsS "http://127.0.0.1:$port/received" | grep -o '"ci-check":[0-9]*' | cut -d: -f2)
+            total=$((total + ${n:-0}))
+          done
+          test "$total" -eq 1
       - if: failure()
         run: docker compose logs
       - if: always()

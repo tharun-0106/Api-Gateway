@@ -1,7 +1,8 @@
 name: api-gateway
 
 # Host ports bind to 127.0.0.1 only and can be changed through .env.
-# Postgres defaults to 5433 on the host, since 5432 is often taken by a local install.
+# Postgres defaults to 5433 and the gateways to 8090-8092 on the host, since
+# 5432 and 8080 are often taken by local installs.
 
 x-backend: &backend
   build:
@@ -10,6 +11,23 @@ x-backend: &backend
   restart: unless-stopped
   healthcheck:
     test: ["CMD", "/usr/local/bin/backend", "-healthcheck"]
+    interval: 2s
+    timeout: 2s
+    retries: 10
+
+x-gateway: &gateway
+  build:
+    context: .
+    target: gateway
+  restart: unless-stopped
+  # Created by `make up` from .env.example, with a random ADMIN_TOKEN.
+  env_file: [.env]
+  depends_on:
+    backend1: { condition: service_healthy }
+    backend2: { condition: service_healthy }
+    backend3: { condition: service_healthy }
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/gateway", "-healthcheck"]
     interval: 2s
     timeout: 2s
     retries: 10
@@ -64,6 +82,25 @@ services:
       BACKEND_NAME: backend3
     ports:
       - "127.0.0.1:${BACKEND3_HOST_PORT:-8083}:8081"
+
+  # Three gateways share the backends. Client port first, admin port second.
+  gateway1:
+    <<: *gateway
+    ports:
+      - "127.0.0.1:${GATEWAY1_HOST_PORT:-8090}:8080"
+      - "127.0.0.1:${GATEWAY1_ADMIN_HOST_PORT:-9091}:9090"
+
+  gateway2:
+    <<: *gateway
+    ports:
+      - "127.0.0.1:${GATEWAY2_HOST_PORT:-8091}:8080"
+      - "127.0.0.1:${GATEWAY2_ADMIN_HOST_PORT:-9092}:9090"
+
+  gateway3:
+    <<: *gateway
+    ports:
+      - "127.0.0.1:${GATEWAY3_HOST_PORT:-8092}:8080"
+      - "127.0.0.1:${GATEWAY3_ADMIN_HOST_PORT:-9093}:9090"
 
 volumes:
   pgdata:
