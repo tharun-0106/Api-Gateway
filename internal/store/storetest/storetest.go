@@ -84,7 +84,7 @@ func exec(t testing.TB, databaseURL, sql string) {
 	defer cancel()
 	conn, err := pgx.Connect(ctx, databaseURL)
 	if err != nil {
-		t.Fatalf("connect to test database: %v", err)
+		t.Fatalf("connect to test database (is the stack up? run `make up`): %v", err)
 	}
 	defer func() { _ = conn.Close(ctx) }()
 	if _, err := conn.Exec(ctx, sql); err != nil {
