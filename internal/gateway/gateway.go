@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"api-gateway/internal/balancer"
@@ -39,6 +40,8 @@ type Gateway struct {
 	pool    *balancer.Pool
 	checker *health.Checker
 	handler http.Handler
+
+	draining atomic.Bool // set once shutdown starts; /readyz then fails
 }
 
 // New builds a gateway from cfg. Nothing runs until Serve.
@@ -102,14 +105,34 @@ func (g *Gateway) Serve(ctx context.Context, public, admin net.Listener) error {
 	case serveErr = <-errc: // one server failed; stop the other too
 	case <-ctx.Done():
 	}
+	return errors.Join(serveErr, g.shutdown(publicSrv, adminSrv))
+}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), g.cfg.ShutdownTimeout)
+// shutdown stops the gateway in order. /readyz fails first, so anything
+// routing by readiness stops sending traffic. The client server then stops
+// accepting connections and waits up to ShutdownTimeout for active requests.
+// Requests still running after that are cut off. The admin server goes last,
+// so /readyz can report draining the whole time.
+func (g *Gateway) shutdown(publicSrv, adminSrv *http.Server) error {
+	g.draining.Store(true)
+	g.log.Info("draining", "timeout", g.cfg.ShutdownTimeout.String())
+
+	var errs []error
+	ctx, cancel := context.WithTimeout(context.Background(), g.cfg.ShutdownTimeout)
 	defer cancel()
-	shutdownErr := errors.Join(
-		wrapShutdown("client", publicSrv.Shutdown(shutdownCtx)),
-		wrapShutdown("admin", adminSrv.Shutdown(shutdownCtx)),
-	)
-	return errors.Join(serveErr, shutdownErr)
+	if err := publicSrv.Shutdown(ctx); err != nil {
+		cutOff := 0
+		for _, s := range g.pool.Snapshot() {
+			cutOff += s.Active
+		}
+		g.log.Warn("shutdown timed out; cutting off active requests", "active", cutOff)
+		errs = append(errs, wrapShutdown("client", err), wrapShutdown("client", publicSrv.Close()))
+	}
+
+	adminCtx, cancelAdmin := context.WithTimeout(context.Background(), adminTimeout)
+	defer cancelAdmin()
+	errs = append(errs, wrapShutdown("admin", adminSrv.Shutdown(adminCtx)))
+	return errors.Join(errs...)
 }
 
 // serve runs srv on l. It returns nil once Shutdown has been called.

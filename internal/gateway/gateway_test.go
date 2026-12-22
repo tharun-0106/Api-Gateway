@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -109,30 +111,60 @@ func TestServeProxiesThenStops(t *testing.T) {
 	}
 }
 
-// running starts a gateway over backends and returns its client and admin URLs.
-// It stops when the test ends.
-func running(t *testing.T, backends []string, overrides map[string]string) (*Gateway, string, string, context.CancelFunc, <-chan error) {
+// instance is a gateway running in the background for one test.
+type instance struct {
+	client, admin string
+	cancel        context.CancelFunc
+	done          chan error
+	once          sync.Once
+	stopped       atomic.Bool // set by stop, so cleanup leaves the result to the test
+	err           error
+}
+
+// stop cancels the gateway and waits for Serve to return its result.
+func (in *instance) stop() error {
+	in.once.Do(func() {
+		in.stopped.Store(true)
+		in.cancel()
+		in.err = <-in.done
+	})
+	return in.err
+}
+
+// running starts a gateway over backends. If the test does not stop it, it is
+// stopped when the test ends and must stop cleanly.
+func running(t *testing.T, backends []string, overrides map[string]string) *instance {
 	t.Helper()
 	g := New(testConfig(t, backends, overrides), slog.New(slog.DiscardHandler), clock.Real{})
 	public, admin := listen(t), listen(t)
 	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- g.Serve(ctx, public, admin) }()
+	in := &instance{
+		client: "http://" + public.Addr().String(),
+		admin:  "http://" + admin.Addr().String(),
+		cancel: cancel,
+		done:   make(chan error, 1),
+	}
+	go func() { in.done <- g.Serve(ctx, public, admin) }()
 	t.Cleanup(func() {
-		cancel()
-		if err := <-done; err != nil {
+		if in.stopped.Load() {
+			return // the test stopped it and checked the result itself
+		}
+		if err := in.stop(); err != nil {
 			t.Errorf("Serve: %v", err)
 		}
 	})
-	return g, "http://" + public.Addr().String(), "http://" + admin.Addr().String(), cancel, done
+	waitFor(t, "admin port up", func() bool {
+		_, _, err := get(t.Context(), in.admin+"/healthz")
+		return err == nil
+	})
+	return in
 }
 
 func TestAdminHealthz(t *testing.T) {
-	_, _, admin, _, _ := running(t, []string{"http://127.0.0.1:1"}, nil)
-	waitFor(t, "/healthz 200", func() bool {
-		code, _, err := get(t.Context(), admin+"/healthz")
-		return err == nil && code == http.StatusOK
-	})
+	in := running(t, []string{"http://127.0.0.1:1"}, nil)
+	if code, _, err := get(t.Context(), in.admin+"/healthz"); err != nil || code != http.StatusOK {
+		t.Fatalf("/healthz = %d, %v; want 200", code, err)
+	}
 }
 
 func TestReadyzFollowsBackendHealth(t *testing.T) {
@@ -140,18 +172,103 @@ func TestReadyzFollowsBackendHealth(t *testing.T) {
 	defer up.Close()
 
 	// With no reachable backend the gateway runs but is not ready.
-	_, _, adminDown, _, _ := running(t, []string{"http://127.0.0.1:1"}, nil)
-	waitFor(t, "admin port up", func() bool {
-		_, _, err := get(t.Context(), adminDown+"/healthz")
-		return err == nil
-	})
-	if code, _, _ := get(t.Context(), adminDown+"/readyz"); code != http.StatusServiceUnavailable {
+	down := running(t, []string{"http://127.0.0.1:1"}, nil)
+	if code, _, _ := get(t.Context(), down.admin+"/readyz"); code != http.StatusServiceUnavailable {
 		t.Fatalf("/readyz with no healthy backend = %d, want 503", code)
 	}
 
-	_, _, adminUp, _, _ := running(t, []string{up.URL}, nil)
+	ready := running(t, []string{up.URL}, nil)
 	waitFor(t, "/readyz 200 once the backend is healthy", func() bool {
-		code, _, err := get(t.Context(), adminUp+"/readyz")
+		code, _, err := get(t.Context(), ready.admin+"/readyz")
 		return err == nil && code == http.StatusOK
 	})
+}
+
+// heldBackend accepts requests and holds each one until release is closed.
+func heldBackend(t *testing.T) (srv *httptest.Server, arrived <-chan struct{}, release chan struct{}) {
+	t.Helper()
+	arr := make(chan struct{}, 16)
+	rel := make(chan struct{})
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			return
+		}
+		arr <- struct{}{}
+		select {
+		case <-rel:
+			_, _ = io.WriteString(w, "finished")
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		select {
+		case <-rel:
+		default:
+			close(rel)
+		}
+	})
+	return srv, arr, rel
+}
+
+func TestShutdownFinishesActiveRequests(t *testing.T) {
+	backend, arrived, release := heldBackend(t)
+	in := running(t, []string{backend.URL}, nil)
+	waitFor(t, "ready", func() bool {
+		code, _, _ := get(t.Context(), in.admin+"/readyz")
+		return code == http.StatusOK
+	})
+
+	result := make(chan int, 1)
+	go func() {
+		code, _, err := get(t.Context(), in.client+"/slow")
+		if err != nil {
+			t.Errorf("in-flight request failed: %v", err)
+		}
+		result <- code
+	}()
+	<-arrived // the request is now inside the backend
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- in.stop() }()
+
+	waitFor(t, "/readyz to report draining", func() bool {
+		code, _, _ := get(t.Context(), in.admin+"/readyz")
+		return code == http.StatusServiceUnavailable
+	})
+	if _, _, err := get(t.Context(), in.client+"/new"); err == nil {
+		t.Fatal("a new request was accepted while draining")
+	}
+
+	close(release)
+	if code := <-result; code != http.StatusOK {
+		t.Fatalf("in-flight request finished with %d, want 200", code)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatalf("Serve: %v, want a clean stop", err)
+	}
+}
+
+func TestShutdownTimeoutCutsOffRequests(t *testing.T) {
+	backend, arrived, _ := heldBackend(t) // never released during the test
+	in := running(t, []string{backend.URL}, map[string]string{"SHUTDOWN_TIMEOUT": "100ms"})
+	waitFor(t, "ready", func() bool {
+		code, _, _ := get(t.Context(), in.admin+"/readyz")
+		return code == http.StatusOK
+	})
+
+	clientErr := make(chan error, 1)
+	go func() {
+		_, _, err := get(t.Context(), in.client+"/stuck")
+		clientErr <- err
+	}()
+	<-arrived
+
+	err := in.stop()
+	if err == nil || !strings.Contains(err.Error(), "shut down client server") {
+		t.Fatalf("Serve = %v, want a shutdown timeout error", err)
+	}
+	if err := <-clientErr; err == nil {
+		t.Fatal("the stuck request got a response, want its connection cut")
+	}
 }

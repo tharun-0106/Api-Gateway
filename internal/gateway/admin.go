@@ -22,12 +22,14 @@ func (g *Gateway) adminHandler() http.Handler {
 type readiness struct {
 	Ready           bool `json:"ready"`
 	HealthyBackends int  `json:"healthy_backends"`
+	Draining        bool `json:"draining"`
 }
 
-// serveReady reports ready when at least one backend is healthy.
+// serveReady reports ready when at least one backend is healthy and the
+// gateway is not shutting down.
 func (g *Gateway) serveReady(w http.ResponseWriter, _ *http.Request) {
-	r := readiness{HealthyBackends: g.pool.HealthyCount()}
-	r.Ready = r.HealthyBackends > 0
+	r := readiness{HealthyBackends: g.pool.HealthyCount(), Draining: g.draining.Load()}
+	r.Ready = r.HealthyBackends > 0 && !r.Draining
 	w.Header().Set("Content-Type", "application/json")
 	if !r.Ready {
 		w.WriteHeader(http.StatusServiceUnavailable)
