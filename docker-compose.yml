@@ -1,0 +1,69 @@
+name: api-gateway
+
+# Host ports bind to 127.0.0.1 only and can be changed through .env.
+# Postgres defaults to 5433 on the host, since 5432 is often taken by a local install.
+
+x-backend: &backend
+  build:
+    context: .
+    target: backend
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/backend", "-healthcheck"]
+    interval: 2s
+    timeout: 2s
+    retries: 10
+
+services:
+  redis:
+    image: redis:7-alpine
+    # No RDB snapshots and no AOF: after a restart Redis starts empty, and the
+    # only recovery path is rebuilding quota from Postgres.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-gateway}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gateway}
+      POSTGRES_DB: ${POSTGRES_DB:-gateway}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  backend1:
+    <<: *backend
+    environment:
+      BACKEND_NAME: backend1
+    ports:
+      - "127.0.0.1:${BACKEND1_HOST_PORT:-8081}:8081"
+
+  backend2:
+    <<: *backend
+    environment:
+      BACKEND_NAME: backend2
+    ports:
+      - "127.0.0.1:${BACKEND2_HOST_PORT:-8082}:8081"
+
+  backend3:
+    <<: *backend
+    environment:
+      BACKEND_NAME: backend3
+    ports:
+      - "127.0.0.1:${BACKEND3_HOST_PORT:-8083}:8081"
+
+volumes:
+  pgdata:
