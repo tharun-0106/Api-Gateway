@@ -1,7 +1,7 @@
 // Command backend runs a demo backend for local runs and crash tests.
 //
 // Settings: BACKEND_NAME (default: the host name) and LISTEN_ADDR (default :8081).
-// Run with -healthcheck to probe a running backend and exit 0 or 1; the
+// Run with -healthcheck to probe the backend on this machine and exit 0 or 1; the
 // container image has no shell or curl, so Docker uses this instead.
 package main
 
@@ -93,20 +93,26 @@ func run(log *slog.Logger, name, addr string) error {
 	return nil
 }
 
+//nolint:gosec // G704: the request only goes to loopback; the port is this process's own setting.
 func probe(addr string) error {
-	host, port, err := net.SplitHostPort(addr)
+	// Only the port is taken from LISTEN_ADDR: the probe runs inside the
+	// container, so the backend is always on loopback.
+	_, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return fmt.Errorf("parse LISTEN_ADDR %q: %w", addr, err)
 	}
-	if host == "" {
-		host = "127.0.0.1"
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	target := "http://" + net.JoinHostPort("127.0.0.1", port) + "/healthz"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return fmt.Errorf("health check request: %w", err)
 	}
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get("http://" + net.JoinHostPort(host, port) + "/healthz")
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("health check: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("health check: status %d", resp.StatusCode)
 	}

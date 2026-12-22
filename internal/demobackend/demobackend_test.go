@@ -13,7 +13,7 @@ import (
 
 func send(t *testing.T, srv *httptest.Server, method, path, requestID, body string) (int, string) {
 	t.Helper()
-	req, err := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+path, strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
@@ -24,7 +24,7 @@ func send(t *testing.T, srv *httptest.Server, method, path, requestID, body stri
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("read body: %v", err)
@@ -128,7 +128,7 @@ func TestConcurrentRequests(t *testing.T) {
 			for i := range perWorker {
 				// Every ID is sent twice, from different goroutines.
 				id := fmt.Sprintf("id-%d-%d", w%(workers/2), i)
-				req, err := http.NewRequest(http.MethodGet, srv.URL+"/", nil)
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/", nil)
 				if err != nil {
 					errs <- err
 					return
@@ -140,7 +140,7 @@ func TestConcurrentRequests(t *testing.T) {
 					return
 				}
 				_, _ = io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
+				_ = resp.Body.Close()
 			}
 		})
 	}
