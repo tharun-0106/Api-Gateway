@@ -48,3 +48,26 @@ func (a *api) createCustomer(w http.ResponseWriter, r *http.Request) {
 	a.log.Info("customer created", "customer_id", c.ID, "plan", c.Plan.ID)
 	writeJSON(w, http.StatusCreated, toJSON(c))
 }
+
+// setPlan handles PUT /admin/customers/{id}/plan {"plan": "enterprise"}. The
+// change applies at once in Postgres and reaches every gateway within
+// AUTH_CACHE_TTL. Usage so far in the period is kept.
+func (a *api) setPlan(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Plan string `json:"plan"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	if req.Plan == "" {
+		writeError(w, http.StatusBadRequest, "plan is required")
+		return
+	}
+	c, err := a.store.SetPlan(r.Context(), r.PathValue("id"), req.Plan)
+	if err != nil {
+		a.storeError(w, err)
+		return
+	}
+	a.log.Info("plan changed", "customer_id", c.ID, "plan", c.Plan.ID)
+	writeJSON(w, http.StatusOK, toJSON(c))
+}

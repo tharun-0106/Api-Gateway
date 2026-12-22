@@ -126,3 +126,41 @@ func TestDatabaseDownIs503(t *testing.T) {
 		t.Fatalf("error %q leaks detail or is missing", body["error"])
 	}
 }
+
+func TestSetPlan(t *testing.T) {
+	t.Parallel()
+	h, st := testAPI(t)
+	c := createCustomer(t, h, "Acme", "free")
+
+	var got customerJSON
+	if code := call(t, h, http.MethodPut, "/admin/customers/"+c.ID+"/plan", map[string]string{"plan": "enterprise"}, &got); code != http.StatusOK {
+		t.Fatalf("status %d, want 200", code)
+	}
+	want := customerJSON{ID: c.ID, Name: "Acme", Plan: "enterprise", PerMinute: 1000, PerMonth: 5000000}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	stored, err := st.Customer(t.Context(), c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Plan.ID != "enterprise" {
+		t.Fatalf("stored plan %s, want enterprise", stored.Plan.ID)
+	}
+
+	for name, tc := range map[string]struct {
+		id   string
+		body any
+		want int
+	}{
+		"unknown plan":     {c.ID, map[string]string{"plan": "platinum"}, http.StatusUnprocessableEntity},
+		"no plan":          {c.ID, map[string]string{}, http.StatusBadRequest},
+		"not JSON":         {c.ID, "plan=pro", http.StatusBadRequest},
+		"unknown customer": {"6f1c1d2e-0000-4000-8000-000000000000", map[string]string{"plan": "pro"}, http.StatusNotFound},
+		"malformed ID":     {"nope", map[string]string{"plan": "pro"}, http.StatusNotFound},
+	} {
+		if code := call(t, h, http.MethodPut, "/admin/customers/"+tc.id+"/plan", tc.body, nil); code != tc.want {
+			t.Errorf("%s: status %d, want %d", name, code, tc.want)
+		}
+	}
+}
