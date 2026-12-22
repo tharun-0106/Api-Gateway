@@ -290,3 +290,45 @@ func waitUntil(t *testing.T, cond func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestCacheServesLastResultWhenLookupFails(t *testing.T) {
+	f := newFakeStore()
+	known, want := f.add("acme")
+	_, unknown := apikey.Generate()
+	clk := clock.NewFake(start)
+	c := newTestCache(f, clk, 100)
+	mustGet(t, c, known)
+	mustGet(t, c, unknown)
+
+	f.fail(errors.New("connection refused"))
+	clk.Advance(5 * time.Second)
+	calls := f.calls.Load()
+
+	got, found := mustGet(t, c, known)
+	if !found || got != want {
+		t.Fatalf("known key during outage = %+v, %v; want the cached customer", got, found)
+	}
+	if _, found := mustGet(t, c, unknown); found {
+		t.Fatal("key cached as unknown was found during the outage")
+	}
+	// After a failed refresh, the next try waits a full TTL.
+	clk.Advance(5*time.Second - time.Nanosecond)
+	mustGet(t, c, known)
+	if n := f.calls.Load() - calls; n != 2 {
+		t.Fatalf("%d lookups during the outage, want 2 (one per key per TTL)", n)
+	}
+
+	// A key never seen before cannot be answered.
+	_, fresh := apikey.Generate()
+	if _, _, err := c.Get(t.Context(), fresh); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("new key during outage: err = %v, want ErrUnavailable", err)
+	}
+
+	// Once Postgres is back, changes show up again.
+	f.fail(nil)
+	f.remove(known)
+	clk.Advance(5 * time.Second)
+	if _, found := mustGet(t, c, known); found {
+		t.Fatal("key removed after recovery is still found")
+	}
+}

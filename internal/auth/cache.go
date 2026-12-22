@@ -111,12 +111,24 @@ func (c *Cache) fetch(ctx context.Context, h apikey.Hash, cl *call) {
 	delete(c.inflight, h)
 	defer close(cl.done)
 
+	now := c.clk.Now()
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		if e, ok := c.entries[h]; ok {
+			// Postgres is unreachable, but this key was checked before, so
+			// its last answer is used. Revoking a key needs Postgres too, so
+			// during a full outage nothing can have changed. If only this
+			// gateway lost Postgres, a revocation made meanwhile is missed
+			// until it reconnects. The next try waits a full TTL, so an
+			// outage costs one slow lookup per key per TTL, not per request.
+			c.log.Warn("API key lookup failed; using the cached result", "err", err, "customer_id", e.customer.ID)
+			e.fetched, e.used = now, now
+			cl.customer, cl.found = e.customer, e.found
+			return
+		}
 		c.log.Warn("API key lookup failed", "err", err)
 		cl.err = fmt.Errorf("%w: %w", ErrUnavailable, err)
 		return
 	}
-	now := c.clk.Now()
 	c.putLocked(h, &entry{customer: cust, found: found, fetched: now, used: now})
 	cl.customer, cl.found = cust, found
 }
