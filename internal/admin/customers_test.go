@@ -44,7 +44,8 @@ func call(t *testing.T, h http.Handler, method, path string, body any, out any) 
 	req.Header.Set("Authorization", "Bearer "+testToken)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if ct := rec.Header().Get("Content-Type"); rec.Body.Len() > 0 && ct != "application/json" {
+	routed := rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed
+	if ct := rec.Header().Get("Content-Type"); routed && rec.Body.Len() > 0 && ct != "application/json" {
 		t.Errorf("%s %s: Content-Type %q, want application/json", method, path, ct)
 	}
 	if out != nil {

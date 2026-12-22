@@ -45,3 +45,23 @@ func TestAdminTokenRequired(t *testing.T) {
 		t.Fatalf("right token on an unknown route: status %d, want 404", rec.Code)
 	}
 }
+
+func TestAdminUnknownRouteAndMethod(t *testing.T) {
+	h := New(nil, testToken, clock.NewFake(time.Now()), slog.New(slog.DiscardHandler))
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodGet, "/admin/customers", http.StatusMethodNotAllowed},
+		{http.MethodDelete, "/admin/customers", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/admin/nothing-here", http.StatusNotFound},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s %s: status %d, want %d", tc.method, tc.path, rec.Code, tc.want)
+		}
+	}
+}
