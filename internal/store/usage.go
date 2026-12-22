@@ -31,3 +31,22 @@ func (s *Store) RecordUsage(ctx context.Context, sourceID, customerID, period st
 	}
 	return nil
 }
+
+// Usage returns a customer's total for a period: the sum over every source.
+// A customer with no usage yet has 0.
+func (s *Store) Usage(ctx context.Context, customerID, period string) (int64, error) {
+	uid, ok := parseID(customerID)
+	if !ok {
+		return 0, fmt.Errorf("sum usage: %w", ErrNotFound)
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	var used int64
+	err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(SUM(used), 0)::bigint FROM usage_counters
+		WHERE customer_id = $1 AND period = $2`, uid, period).Scan(&used)
+	if err != nil {
+		return 0, fmt.Errorf("sum usage: %w", err)
+	}
+	return used, nil
+}

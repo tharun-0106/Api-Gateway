@@ -71,3 +71,42 @@ func TestRecordUsageRejectsBadInput(t *testing.T) {
 		}
 	}
 }
+
+func TestUsageSumsSourcesWithinAPeriod(t *testing.T) {
+	t.Parallel()
+	s := storetest.New(t)
+	a, err := s.CreateCustomer(t.Context(), "A", "pro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.CreateCustomer(t.Context(), "B", "pro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := func(source, customer, period string, used int64) {
+		t.Helper()
+		if err := s.RecordUsage(t.Context(), source, customer, period, used); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record("gw-1", a.ID, "2027-01", 10)
+	record("gw-2", a.ID, "2027-01", 15)
+	record("gw-1", a.ID, "2027-02", 100)  // another month
+	record("gw-1", b.ID, "2027-01", 1000) // another customer
+
+	used, err := s.Usage(t.Context(), a.ID, "2027-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used != 25 {
+		t.Fatalf("usage = %d, want 25", used)
+	}
+
+	none, err := s.Usage(t.Context(), a.ID, "2027-03")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if none != 0 {
+		t.Fatalf("usage in an empty month = %d, want 0", none)
+	}
+}
