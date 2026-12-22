@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -13,6 +14,9 @@ import (
 	"api-gateway/internal/clock"
 	"api-gateway/internal/store"
 )
+
+// maxBody limits request bodies; admin requests are small JSON objects.
+const maxBody = 1 << 20
 
 type api struct {
 	store *store.Store
@@ -29,6 +33,7 @@ func New(st *store.Store, token string, clk clock.Clock, log *slog.Logger) http.
 
 func (a *api) routes() *http.ServeMux {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /admin/customers", a.createCustomer)
 	mux.HandleFunc("/admin/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "no such admin endpoint")
 	})
@@ -62,4 +67,34 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// decode reads a JSON object into v. Unknown fields are refused, so a typo
+// such as "plna" fails loudly instead of being ignored.
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return false
+	}
+	if d.More() {
+		writeError(w, http.StatusBadRequest, "body must hold one JSON object")
+		return false
+	}
+	return true
+}
+
+// storeError answers a failed store call. Anything but a known error means
+// Postgres could not answer, so the request may succeed later.
+func (a *api) storeError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not found")
+	case errors.Is(err, store.ErrUnknownPlan):
+		writeError(w, http.StatusUnprocessableEntity, "unknown plan")
+	default:
+		a.log.Error("admin request failed", "err", err)
+		writeError(w, http.StatusServiceUnavailable, "database unavailable")
+	}
 }
