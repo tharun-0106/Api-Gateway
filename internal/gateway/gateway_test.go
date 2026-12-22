@@ -14,10 +14,38 @@ import (
 	"testing"
 	"time"
 
+	"api-gateway/internal/apikey"
+	"api-gateway/internal/auth"
 	"api-gateway/internal/clock"
 	"api-gateway/internal/config"
 	"api-gateway/internal/demobackend"
+	"api-gateway/internal/store"
 )
+
+// testKey is the one key that gateways from newTestGateway accept.
+var testKey, testKeyHash = apikey.Generate()
+
+var testCustomer = store.Customer{
+	ID: "00000000-0000-4000-8000-000000000001", Name: "test",
+	Plan: store.Plan{ID: "pro", PerMinute: 100, PerMonth: 100000},
+}
+
+// newTestGateway builds a gateway that needs no Postgres: keys are checked
+// against testKey only, and its store points at a port where nothing listens.
+func newTestGateway(t *testing.T, cfg config.Config, log *slog.Logger, clk clock.Clock) *Gateway {
+	t.Helper()
+	st, err := store.Open(cfg.DatabaseURL, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	return build(cfg, log, clk, st, func(_ context.Context, h apikey.Hash) (store.Customer, error) {
+		if h == testKeyHash {
+			return testCustomer, nil
+		}
+		return store.Customer{}, store.ErrNotFound
+	})
+}
 
 // testConfig returns validated settings for backends, with overrides.
 func testConfig(t *testing.T, backends []string, overrides map[string]string) config.Config {
@@ -45,11 +73,13 @@ func listen(t *testing.T) net.Listener {
 	return l
 }
 
+// get sends a GET with testKey.
 func get(ctx context.Context, url string) (int, http.Header, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, nil, err
 	}
+	req.Header.Set(auth.Header, testKey)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return 0, nil, err
@@ -78,7 +108,7 @@ func TestServeProxiesThenStops(t *testing.T) {
 	defer backend.Close()
 
 	cfg := testConfig(t, []string{backend.URL}, nil)
-	g := New(cfg, slog.New(slog.DiscardHandler), clock.Real{})
+	g := newTestGateway(t, cfg, slog.New(slog.DiscardHandler), clock.Real{})
 	public, admin := listen(t), listen(t)
 	url := "http://" + public.Addr().String()
 
@@ -135,7 +165,7 @@ func (in *instance) stop() error {
 // stopped when the test ends and must stop cleanly.
 func running(t *testing.T, backends []string, overrides map[string]string) *instance {
 	t.Helper()
-	g := New(testConfig(t, backends, overrides), slog.New(slog.DiscardHandler), clock.Real{})
+	g := newTestGateway(t, testConfig(t, backends, overrides), slog.New(slog.DiscardHandler), clock.Real{})
 	public, admin := listen(t), listen(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	in := &instance{
@@ -270,5 +300,57 @@ func TestShutdownTimeoutCutsOffRequests(t *testing.T) {
 	}
 	if err := <-clientErr; err == nil {
 		t.Fatal("the stuck request got a response, want its connection cut")
+	}
+}
+
+func TestRequestsNeedAValidKey(t *testing.T) {
+	var reached atomic.Int64
+	var forwardedKey atomic.Value
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			return
+		}
+		reached.Add(1)
+		forwardedKey.Store(r.Header.Values(auth.Header))
+	}))
+	defer backend.Close()
+	in := running(t, []string{backend.URL}, nil)
+	waitFor(t, "ready", func() bool {
+		code, _, _ := get(t.Context(), in.admin+"/readyz")
+		return code == http.StatusOK
+	})
+
+	send := func(key string) int {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, in.client+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key != "" {
+			req.Header.Set(auth.Header, key)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	other, _ := apikey.Generate()
+	for name, key := range map[string]string{"no key": "", "malformed key": "abc", "unknown key": other} {
+		if code := send(key); code != http.StatusUnauthorized {
+			t.Errorf("%s: status %d, want 401", name, code)
+		}
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("%d requests without a valid key reached the backend", n)
+	}
+
+	if code := send(testKey); code != http.StatusOK {
+		t.Fatalf("valid key: status %d, want 200", code)
+	}
+	if got := forwardedKey.Load().([]string); len(got) != 0 {
+		t.Fatalf("backend received %s: %v", auth.Header, got)
 	}
 }

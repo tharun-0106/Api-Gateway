@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"api-gateway/internal/auth"
 	"api-gateway/internal/clock"
 	"api-gateway/internal/demobackend"
 )
@@ -55,6 +56,7 @@ func sendWithID(ctx context.Context, url, id string) (int, error) {
 		return 0, err
 	}
 	req.Header.Set("X-Request-ID", id)
+	req.Header.Set(auth.Header, testKey)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return 0, err
@@ -84,7 +86,7 @@ func TestBackendFailureUnderLoad(t *testing.T) {
 	logs := &lockedBuffer{}
 	clk := clock.NewFake(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
 	cfg := testConfig(t, urls, nil)
-	g := New(cfg, slog.New(slog.NewJSONHandler(logs, nil)), clk)
+	g := newTestGateway(t, cfg, slog.New(slog.NewJSONHandler(logs, nil)), clk)
 	public, admin := listen(t), listen(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)

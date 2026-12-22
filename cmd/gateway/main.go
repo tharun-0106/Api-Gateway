@@ -16,6 +16,7 @@ import (
 	"api-gateway/internal/config"
 	"api-gateway/internal/gateway"
 	"api-gateway/internal/probe"
+	"api-gateway/internal/store"
 )
 
 func main() {
@@ -69,5 +70,13 @@ func run(cfg config.Config, log *slog.Logger) error {
 		_ = public.Close()
 		return fmt.Errorf("listen on %s: %w", cfg.AdminAddr, err)
 	}
-	return gateway.New(cfg, log, clock.Real{}).Serve(ctx, public, admin)
+	// Postgres need not be up yet: the pool connects on first use.
+	st, err := store.Open(cfg.DatabaseURL, cfg.PostgresTimeout)
+	if err != nil {
+		_ = public.Close()
+		_ = admin.Close()
+		return err
+	}
+	defer st.Close()
+	return gateway.New(cfg, log, clock.Real{}, st).Serve(ctx, public, admin)
 }

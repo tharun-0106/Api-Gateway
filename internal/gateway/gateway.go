@@ -1,5 +1,6 @@
 // Package gateway assembles the parts into a running gateway: the balancer,
-// health checks, the proxy and its middleware, and the HTTP servers.
+// health checks, API key checks, the proxy and its middleware, and the HTTP
+// servers.
 package gateway
 
 import (
@@ -12,11 +13,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"api-gateway/internal/auth"
 	"api-gateway/internal/balancer"
 	"api-gateway/internal/clock"
 	"api-gateway/internal/config"
 	"api-gateway/internal/health"
 	"api-gateway/internal/proxy"
+	"api-gateway/internal/store"
 )
 
 // The admin port only serves small local endpoints.
@@ -37,15 +40,24 @@ const (
 type Gateway struct {
 	cfg     config.Config
 	log     *slog.Logger
+	store   *store.Store
 	pool    *balancer.Pool
 	checker *health.Checker
+	keys    *auth.Cache
 	handler http.Handler
 
 	draining atomic.Bool // set once shutdown starts; /readyz then fails
 }
 
-// New builds a gateway from cfg. Nothing runs until Serve.
-func New(cfg config.Config, log *slog.Logger, clk clock.Clock) *Gateway {
+// New builds a gateway from cfg that finds customers in st. Nothing runs
+// until Serve. The caller closes st after Serve returns.
+func New(cfg config.Config, log *slog.Logger, clk clock.Clock, st *store.Store) *Gateway {
+	return build(cfg, log, clk, st, st.LookupKey)
+}
+
+// build is New with the key lookup passed separately, so tests of the proxy
+// layer can run without Postgres.
+func build(cfg config.Config, log *slog.Logger, clk clock.Clock, st *store.Store, lookup auth.Lookup) *Gateway {
 	pool := balancer.New(cfg.Backends)
 	checker := health.New(pool, clk, health.Options{
 		Interval:  cfg.HealthInterval,
@@ -58,11 +70,14 @@ func New(cfg config.Config, log *slog.Logger, clk clock.Clock) *Gateway {
 		ResponseTimeout: cfg.BackendResponseTimeout,
 	}, log)
 
-	// Request ID first, so every log line and error body has one; the log
-	// before the body limit, so refused bodies are logged too.
-	h := proxy.RequestID(proxy.AccessLog(log, clk)(proxy.BodyLimit(cfg.MaxBodyBytes)(p)))
+	keys := auth.NewCache(lookup, clk, cfg.AuthCacheTTL, cfg.AuthCacheSize, log)
 
-	return &Gateway{cfg: cfg, log: log, pool: pool, checker: checker, handler: h}
+	// Request ID first, so every log line and error body has one. The log
+	// next, so refused requests are logged too. Then the key check, so a
+	// client without a valid key learns nothing more, not even the body limit.
+	h := proxy.RequestID(proxy.AccessLog(log, clk)(auth.Middleware(keys)(proxy.BodyLimit(cfg.MaxBodyBytes)(p))))
+
+	return &Gateway{cfg: cfg, log: log, store: st, pool: pool, checker: checker, keys: keys, handler: h}
 }
 
 // Handler is the client-facing handler.
@@ -71,10 +86,12 @@ func (g *Gateway) Handler() http.Handler { return g.handler }
 // Serve runs health checks, serves client traffic on public and the admin
 // endpoints on admin until ctx ends, then shuts both servers down.
 func (g *Gateway) Serve(ctx context.Context, public, admin net.Listener) error {
-	// Health checks outlive ctx: they keep running while requests drain.
-	checkCtx, stopChecks := context.WithCancel(context.WithoutCancel(ctx))
-	defer stopChecks()
-	go g.checker.Run(checkCtx)
+	// Health checks and the key cache sweep outlive ctx: they keep running
+	// while requests drain.
+	bgCtx, stopBackground := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopBackground()
+	go g.checker.Run(bgCtx)
+	go g.keys.Run(bgCtx)
 
 	errorLog := slog.NewLogLogger(g.log.Handler(), slog.LevelWarn)
 	publicSrv := &http.Server{
