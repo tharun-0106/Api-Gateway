@@ -10,8 +10,9 @@ import (
 
 // Every migration must undo cleanly, or a bad deploy could not be rolled back.
 func TestMigrationsGoDownAndUpAgain(t *testing.T) {
+	t.Parallel()
 	s := storetest.New(t) // already migrated up
-	m, err := s.Migrator()
+	m, err := s.Migrator(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,8 +50,9 @@ func TestMigrationsGoDownAndUpAgain(t *testing.T) {
 
 // A second run must find nothing to do, so migrations can run on every start.
 func TestMigrateTwiceIsANoOp(t *testing.T) {
+	t.Parallel()
 	s := storetest.New(t)
-	m, err := s.Migrator()
+	m, err := s.Migrator(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,5 +63,41 @@ func TestMigrateTwiceIsANoOp(t *testing.T) {
 	}
 	if len(again) != 0 {
 		t.Fatalf("second run applied %d migrations, want 0", len(again))
+	}
+}
+
+// Two migrators racing on one schema must apply each migration exactly once.
+func TestConcurrentMigratorsApplyEachMigrationOnce(t *testing.T) {
+	t.Parallel()
+	s := storetest.New(t)
+	reset, err := s.Migrator(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reset.Close() }()
+	if _, err := reset.DownTo(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	applied := make(chan int, 2)
+	for range 2 {
+		go func() {
+			m, err := s.Migrator(t.Context())
+			if err != nil {
+				t.Error(err)
+				applied <- 0
+				return
+			}
+			defer func() { _ = m.Close() }()
+			res, err := m.Up(t.Context())
+			if err != nil {
+				t.Error(err)
+			}
+			applied <- len(res)
+		}()
+	}
+	total := <-applied + <-applied
+	if want := len(reset.ListSources()); total != want {
+		t.Fatalf("applied %d migrations in total, want %d", total, want)
 	}
 }

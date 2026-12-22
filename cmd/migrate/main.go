@@ -39,14 +39,14 @@ func run(log *slog.Logger) error {
 	}
 	defer s.Close()
 
-	m, err := s.Migrator()
+	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
+	defer cancel()
+	m, err := s.Migrator(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = m.Close() }()
 
-	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
-	defer cancel()
 	results, err := m.Up(ctx)
 	for _, r := range results {
 		log.Info("applied migration", "file", r.Source.Path, "duration_ms", r.Duration.Milliseconds())

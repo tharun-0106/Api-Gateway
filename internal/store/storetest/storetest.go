@@ -49,7 +49,7 @@ func URL(t testing.TB) string {
 	schemaURL := u.String()
 
 	s := open(t, schemaURL)
-	m, err := s.Migrator()
+	m, err := s.Migrator(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
