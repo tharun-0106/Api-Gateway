@@ -40,6 +40,7 @@ const (
 type Gateway struct {
 	cfg     config.Config
 	log     *slog.Logger
+	clk     clock.Clock
 	store   *store.Store
 	pool    *balancer.Pool
 	checker *health.Checker
@@ -77,7 +78,7 @@ func build(cfg config.Config, log *slog.Logger, clk clock.Clock, st *store.Store
 	// client without a valid key learns nothing more, not even the body limit.
 	h := proxy.RequestID(proxy.AccessLog(log, clk)(auth.Middleware(keys)(proxy.BodyLimit(cfg.MaxBodyBytes)(p))))
 
-	return &Gateway{cfg: cfg, log: log, store: st, pool: pool, checker: checker, keys: keys, handler: h}
+	return &Gateway{cfg: cfg, log: log, clk: clk, store: st, pool: pool, checker: checker, keys: keys, handler: h}
 }
 
 // Handler is the client-facing handler.

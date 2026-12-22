@@ -354,3 +354,11 @@ func TestRequestsNeedAValidKey(t *testing.T) {
 		t.Fatalf("backend received %s: %v", auth.Header, got)
 	}
 }
+
+func TestAdminAPINeedsTheToken(t *testing.T) {
+	in := running(t, []string{"http://127.0.0.1:1"}, nil)
+	code, _, err := get(t.Context(), in.admin+"/admin/customers")
+	if err != nil || code != http.StatusUnauthorized {
+		t.Fatalf("admin API without token = %d, %v; want 401", code, err)
+	}
+}
