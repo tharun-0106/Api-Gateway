@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          # Keep in step with GOLANGCI_VERSION in the Makefile.
+          version: v2.16.0
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          # The oldest Go version the module supports, from go.mod.
+          go-version-file: go.mod
+      - run: go test -race ./...
+
+  stack:
+    # Checks that the Compose stack builds and every service turns healthy.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker compose up -d --build --wait
+      - run: "curl -fsS -H 'X-Request-ID: ci-check' http://127.0.0.1:8081/"
+      - run: "curl -fsS http://127.0.0.1:8081/received | grep -q '\"ci-check\":1'"
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v
