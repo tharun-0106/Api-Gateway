@@ -11,7 +11,6 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"api-gateway/internal/demobackend"
+	"api-gateway/internal/probe"
 )
 
 const shutdownTimeout = 10 * time.Second
@@ -32,7 +32,7 @@ func main() {
 		addr = ":8081"
 	}
 	if *healthcheck {
-		if err := probe(addr); err != nil {
+		if err := probe.Local(addr, "/healthz", 2*time.Second); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -89,32 +89,6 @@ func run(log *slog.Logger, name, addr string) error {
 	}
 	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve: %w", err)
-	}
-	return nil
-}
-
-//nolint:gosec // G704: the request only goes to loopback; the port is this process's own setting.
-func probe(addr string) error {
-	// Only the port is taken from LISTEN_ADDR: the probe runs inside the
-	// container, so the backend is always on loopback.
-	_, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("parse LISTEN_ADDR %q: %w", addr, err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	target := "http://" + net.JoinHostPort("127.0.0.1", port) + "/healthz"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		return fmt.Errorf("health check request: %w", err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("health check: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("health check: status %d", resp.StatusCode)
 	}
 	return nil
 }

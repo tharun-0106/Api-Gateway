@@ -1,0 +1,151 @@
+// Package gateway assembles the parts into a running gateway: the balancer,
+// health checks, the proxy and its middleware, and the HTTP servers.
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"sync/atomic"
+	"time"
+
+	"api-gateway/internal/balancer"
+	"api-gateway/internal/clock"
+	"api-gateway/internal/config"
+	"api-gateway/internal/health"
+	"api-gateway/internal/proxy"
+)
+
+// The admin port only serves small local endpoints.
+const adminTimeout = 5 * time.Second
+
+// Client-facing server limits. The write timeout must outlast the backend
+// response timeout, or slow backends would be cut off as a broken connection
+// instead of getting a clear 504.
+const (
+	readHeaderTimeout = 10 * time.Second
+	readTimeout       = time.Minute // a whole request, body included
+	idleTimeout       = 2 * time.Minute
+	maxHeaderBytes    = 1 << 20
+	writeTimeoutExtra = time.Minute // added to the backend response timeout
+)
+
+// Gateway is one gateway process.
+type Gateway struct {
+	cfg     config.Config
+	log     *slog.Logger
+	pool    *balancer.Pool
+	checker *health.Checker
+	handler http.Handler
+
+	draining atomic.Bool // set once shutdown starts; /readyz then fails
+}
+
+// New builds a gateway from cfg. Nothing runs until Serve.
+func New(cfg config.Config, log *slog.Logger, clk clock.Clock) *Gateway {
+	pool := balancer.New(cfg.Backends)
+	checker := health.New(pool, clk, health.Options{
+		Interval:  cfg.HealthInterval,
+		Timeout:   cfg.HealthTimeout,
+		Failures:  cfg.HealthFailures,
+		Successes: cfg.HealthSuccesses,
+	}, log)
+	p := proxy.New(pool, proxy.Options{
+		DialTimeout:     cfg.BackendDialTimeout,
+		ResponseTimeout: cfg.BackendResponseTimeout,
+	}, log)
+
+	// Request ID first, so every log line and error body has one; the log
+	// before the body limit, so refused bodies are logged too.
+	h := proxy.RequestID(proxy.AccessLog(log, clk)(proxy.BodyLimit(cfg.MaxBodyBytes)(p)))
+
+	return &Gateway{cfg: cfg, log: log, pool: pool, checker: checker, handler: h}
+}
+
+// Handler is the client-facing handler.
+func (g *Gateway) Handler() http.Handler { return g.handler }
+
+// Serve runs health checks, serves client traffic on public and the admin
+// endpoints on admin until ctx ends, then shuts both servers down.
+func (g *Gateway) Serve(ctx context.Context, public, admin net.Listener) error {
+	// Health checks outlive ctx: they keep running while requests drain.
+	checkCtx, stopChecks := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopChecks()
+	go g.checker.Run(checkCtx)
+
+	errorLog := slog.NewLogLogger(g.log.Handler(), slog.LevelWarn)
+	publicSrv := &http.Server{
+		Handler:           g.handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      g.cfg.BackendResponseTimeout + writeTimeoutExtra,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
+		ErrorLog:          errorLog,
+	}
+	adminSrv := &http.Server{
+		Handler:           g.adminHandler(),
+		ReadHeaderTimeout: adminTimeout,
+		ReadTimeout:       adminTimeout,
+		WriteTimeout:      adminTimeout,
+		IdleTimeout:       idleTimeout,
+		ErrorLog:          errorLog,
+	}
+
+	errc := make(chan error, 2)
+	go func() { errc <- serve("client", publicSrv, public) }()
+	go func() { errc <- serve("admin", adminSrv, admin) }()
+	g.log.Info("serving", "client_addr", public.Addr().String(), "admin_addr", admin.Addr().String())
+
+	var serveErr error
+	select {
+	case serveErr = <-errc: // one server failed; stop the other too
+	case <-ctx.Done():
+	}
+	return errors.Join(serveErr, g.shutdown(publicSrv, adminSrv))
+}
+
+// shutdown stops the gateway in order. /readyz fails first, so anything
+// routing by readiness stops sending traffic. The client server then stops
+// accepting connections and waits up to ShutdownTimeout for active requests.
+// Requests still running after that are cut off. The admin server goes last,
+// so /readyz can report draining the whole time.
+func (g *Gateway) shutdown(publicSrv, adminSrv *http.Server) error {
+	g.draining.Store(true)
+	g.log.Info("draining", "timeout", g.cfg.ShutdownTimeout.String())
+
+	var errs []error
+	ctx, cancel := context.WithTimeout(context.Background(), g.cfg.ShutdownTimeout)
+	defer cancel()
+	if err := publicSrv.Shutdown(ctx); err != nil {
+		cutOff := 0
+		for _, s := range g.pool.Snapshot() {
+			cutOff += s.Active
+		}
+		g.log.Warn("shutdown timed out; cutting off active requests", "active", cutOff)
+		errs = append(errs, wrapShutdown("client", err), wrapShutdown("client", publicSrv.Close()))
+	}
+
+	adminCtx, cancelAdmin := context.WithTimeout(context.Background(), adminTimeout)
+	defer cancelAdmin()
+	errs = append(errs, wrapShutdown("admin", adminSrv.Shutdown(adminCtx)))
+	return errors.Join(errs...)
+}
+
+// serve runs srv on l. It returns nil once Shutdown has been called.
+func serve(name string, srv *http.Server, l net.Listener) error {
+	if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("serve %s traffic: %w", name, err)
+	}
+	return nil
+}
+
+func wrapShutdown(name string, err error) error {
+	if err != nil {
+		return fmt.Errorf("shut down %s server: %w", name, err)
+	}
+	return nil
+}
