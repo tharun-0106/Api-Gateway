@@ -95,8 +95,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a := &attempt{backend: b}
-	// Deferred so the count drops even if the response copy aborts the handler.
-	defer func() { p.pool.Done(a.backend) }()
+	// Deferred so this runs even if the response copy aborts the handler.
+	defer func() {
+		p.pool.Done(a.backend)
+		noteBackend(r.Context(), a.backend.Name(), a.retried)
+	}()
 	p.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), attemptKey{}, a)))
 }
 
