@@ -35,7 +35,7 @@ type Checker struct {
 	mu    sync.Mutex // guards state; held only while applying results
 	state map[*balancer.Backend]*record
 
-	rounds atomic.Int64 // completed rounds, so tests can wait for one
+	rounds atomic.Int64 // completed rounds
 }
 
 // record is the run of results for one backend.
@@ -103,6 +103,10 @@ func (c *Checker) CheckAll(ctx context.Context) {
 	c.mu.Unlock()
 	c.rounds.Add(1)
 }
+
+// Rounds returns how many rounds of checks have completed. Callers use it to
+// wait for a round after moving a fake clock.
+func (c *Checker) Rounds() int64 { return c.rounds.Load() }
 
 // apply updates one backend's record with a result. Caller holds c.mu.
 func (c *Checker) apply(b *balancer.Backend, ok bool) {

@@ -194,9 +194,9 @@ func TestCancelledRoundChangesNothing(t *testing.T) {
 func waitRounds(t *testing.T, c *Checker, n int64) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for c.rounds.Load() < n {
+	for c.Rounds() < n {
 		if time.Now().After(deadline) {
-			t.Fatalf("checker finished %d rounds, want %d", c.rounds.Load(), n)
+			t.Fatalf("checker finished %d rounds, want %d", c.Rounds(), n)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -222,7 +222,7 @@ func TestRunChecksOnTheInterval(t *testing.T) {
 
 	b.up.Store(false)
 	clk.Advance(opts.Interval - time.Millisecond)
-	if got := c.rounds.Load(); got != 1 {
+	if got := c.Rounds(); got != 1 {
 		t.Fatalf("a round ran before the interval: rounds = %d", got)
 	}
 	for i := range int64(opts.Failures) {
