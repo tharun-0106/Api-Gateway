@@ -23,3 +23,16 @@ func (a *api) createKey(w http.ResponseWriter, r *http.Request) {
 		Key        string `json:"key"`
 	}{id, customerID, key})
 }
+
+// revokeKey handles POST /admin/keys/{id}/revoke. Gateways stop accepting the
+// key once their cached lookup expires, within AUTH_CACHE_TTL. Revoking twice
+// is not an error.
+func (a *api) revokeKey(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := a.store.RevokeKey(r.Context(), id); err != nil {
+		a.storeError(w, err)
+		return
+	}
+	a.log.Info("API key revoked", "key_id", id)
+	w.WriteHeader(http.StatusNoContent)
+}

@@ -35,6 +35,7 @@ func (a *api) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /admin/customers", a.createCustomer)
 	mux.HandleFunc("POST /admin/customers/{id}/keys", a.createKey)
+	mux.HandleFunc("POST /admin/keys/{id}/revoke", a.revokeKey)
 	// Unknown paths and wrong methods get ServeMux's plain 404 and 405.
 	return mux
 }

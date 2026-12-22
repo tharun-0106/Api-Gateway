@@ -69,3 +69,32 @@ func TestCreateKeyUnknownCustomer(t *testing.T) {
 		}
 	}
 }
+
+func TestRevokeKey(t *testing.T) {
+	t.Parallel()
+	h, st := testAPI(t)
+	c := createCustomer(t, h, "Acme", "pro")
+	k := createKey(t, h, c.ID)
+	kept := createKey(t, h, c.ID)
+
+	for i := range 2 { // the second revoke must succeed too
+		if code := call(t, h, http.MethodPost, "/admin/keys/"+k.ID+"/revoke", nil, nil); code != http.StatusNoContent {
+			t.Fatalf("revoke %d: status %d, want 204", i+1, code)
+		}
+	}
+	if _, err := st.LookupKey(t.Context(), apikey.Of(k.Key)); err == nil {
+		t.Fatal("revoked key still works")
+	}
+	if _, err := st.LookupKey(t.Context(), apikey.Of(kept.Key)); err != nil {
+		t.Fatalf("the other key stopped working: %v", err)
+	}
+
+	for _, id := range []string{"6f1c1d2e-0000-4000-8000-000000000000", "not-a-uuid"} {
+		if code := call(t, h, http.MethodPost, "/admin/keys/"+id+"/revoke", nil, nil); code != http.StatusNotFound {
+			t.Errorf("revoke %q: status %d, want 404", id, code)
+		}
+	}
+	if code := call(t, h, http.MethodGet, "/admin/keys/"+k.ID+"/revoke", nil, nil); code != http.StatusMethodNotAllowed {
+		t.Errorf("GET revoke: status %d, want 405", code)
+	}
+}
