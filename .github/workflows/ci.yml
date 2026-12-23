@@ -130,3 +130,15 @@ jobs:
         run: docker compose logs
       - if: always()
         run: docker compose down -v
+
+  chaos:
+    # A short crash test, on stacks that the runner starts and removes itself. The
+    # published results come from a longer run.
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: make chaos RUNS=1 OUT=
