@@ -47,5 +47,15 @@ $(GOLANGCI):
 	GOBIN="$(CURDIR)/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION)
 	mv bin/golangci-lint$(EXE) $@
 
-bench chaos: ## Not built yet
+# Crash runs per quota mode, the first seed, how many stacks run side by side, and the
+# results file (empty: only print).
+RUNS ?= 20
+SEED ?= 1
+STACKS ?= 2
+OUT ?= docs/RESULTS.md
+
+chaos: ## Crash tests on stacks of their own; writes docs/RESULTS.md
+	go run ./cmd/chaos -runs $(RUNS) -seed $(SEED) -stacks $(STACKS) -out "$(OUT)"
+
+bench: ## Not built yet
 	@echo "make $@: not implemented yet" >&2; exit 1

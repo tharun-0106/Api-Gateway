@@ -56,7 +56,7 @@ func (f *fixture) releaseWith(id string, total int64, o BatchOptions) bool {
 
 func (f *fixture) reclaimed() int64 {
 	f.t.Helper()
-	n, err := f.reclaim(f.t.Context(), f.id, f.period)
+	n, err := Reclaim(f.t.Context(), f.rdb, f.id, f.period, f.timeout)
 	if err != nil {
 		f.t.Fatal(err)
 	}

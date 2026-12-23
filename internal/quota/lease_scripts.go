@@ -96,6 +96,13 @@ func (s scripts) reclaim(ctx context.Context, customerID string, p Period) (int6
 	return n, nil
 }
 
+// Reclaim closes a customer's expired leases in the period and returns how many
+// there were. Gateways do this themselves when they need quota; it is for tools
+// that look at Redis after every gateway has stopped.
+func Reclaim(ctx context.Context, rdb *redis.Client, customerID string, p Period, timeout time.Duration) (int64, error) {
+	return scripts{rdb: rdb, timeout: timeout}.reclaim(ctx, customerID, p)
+}
+
 func (s scripts) runLease(ctx context.Context, name string, script *redis.Script, customerID string, p Period, args ...any) *redis.Cmd {
 	ctx, cancel := s.callContext(ctx)
 	defer cancel()
