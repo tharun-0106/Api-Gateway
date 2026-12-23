@@ -11,7 +11,7 @@ import (
 func batch(size int) BatchOptions {
 	return BatchOptions{
 		Gateway: "gw1", Size: size, LeaseTime: 10 * time.Second, Margin: 2 * time.Second,
-		ReportInterval: time.Second,
+		ReportInterval: time.Second, IdleRelease: 5 * time.Second,
 	}
 }
 

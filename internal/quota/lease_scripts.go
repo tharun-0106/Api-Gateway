@@ -35,6 +35,7 @@ type BatchOptions struct {
 	Margin    time.Duration // a lease is not used for this long before that
 
 	ReportInterval time.Duration
+	IdleRelease    time.Duration // without requests; the lease is then given back
 }
 
 type acquireReply struct {

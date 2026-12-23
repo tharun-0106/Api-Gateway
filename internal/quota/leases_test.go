@@ -87,6 +87,16 @@ func (g *gateway) expect(c store.Customer, want Decision) Reservation {
 	return r
 }
 
+// leaseID returns the ID of the customer's current lease.
+func (g *gateway) leaseID(c store.Customer) string {
+	g.leases.mu.Lock()
+	defer g.leases.mu.Unlock()
+	if le := g.leases.current[c.ID]; le != nil {
+		return le.id
+	}
+	return ""
+}
+
 func TestLeaseServesFromMemory(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -140,9 +150,9 @@ func TestConcurrentRequestsOnLeases(t *testing.T) {
 		t.Fatalf("%d allowed and %d refused, want the 300 that were left and 500", allowed.Load(), refused.Load())
 	}
 	for _, g := range gateways {
-		g.reportLeases(t.Context())
+		g.Close(t.Context())
 	}
-	f.want("after both reported", 1000, 0, 0)
+	f.want("after both closed", 1000, 0, 0)
 }
 
 func TestLeaseIsUsedUntilItsDeadline(t *testing.T) {
@@ -174,6 +184,72 @@ func TestLeaseIsUsedUntilItsDeadline(t *testing.T) {
 	g.serve(c, 1)
 }
 
+// Unused quota in a live lease hides that Redis is missing requests. They must
+// be added once it no longer does.
+func TestCatchUpLooksAgainWhileQuotaIsLeased(t *testing.T) {
+	t.Parallel()
+	for name, end := range map[string]func(*gateway){
+		"the customer goes idle": func(g *gateway) {
+			g.clk.Advance(10 * time.Second)
+			g.reportLeases(g.t.Context())
+		},
+		"the gateway stops": func(g *gateway) { g.Close(g.t.Context()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			f.restoreTo(0)
+			g := newGateway(t, "a", redistest.URL(t), 50, &record{})
+			c := f.customer(plan(1000, 1000))
+			g.serve(c, 20)
+			f.expire(g.leaseID(c))
+			g.reportLeases(t.Context()) // rejected
+			g.serve(c, 1)
+			g.reportLeases(t.Context())
+			g.CatchUp(t.Context())
+			f.want("hidden by the new lease", 1, 49, 1)
+			reads := g.rec.count()
+			g.CatchUp(t.Context())
+			if g.rec.count() != reads {
+				t.Fatal("looked again at once")
+			}
+			end(g)
+			g.CatchUp(t.Context())
+			f.want("no lease left to hide it", 21, 0, 0)
+			reads = g.rec.count()
+			g.clk.Advance(time.Hour)
+			g.CatchUp(t.Context())
+			if g.rec.count() != reads {
+				t.Fatal("looked again with nothing left to find")
+			}
+		})
+	}
+}
+
+func TestIdleLeaseIsReleased(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.restoreTo(0)
+	g := newGateway(t, "a", redistest.URL(t), 50, &record{})
+	c := f.customer(plan(1000, 1000))
+	g.serve(c, 3)
+	slow := g.expect(c, Allowed)
+
+	g.clk.Advance(5 * time.Second)
+	g.reportLeases(t.Context())
+	f.want("idle, but one request is not sent yet", 3, 47, 1)
+	g.rec.add(1)
+	g.Sent(slow)
+	g.reportLeases(t.Context())
+	f.want("idle", 4, 0, 0)
+
+	g.serve(c, 1)
+	f.want("used again", 4, 50, 1)
+	g.clk.Advance(5*time.Second - 1)
+	g.reportLeases(t.Context())
+	f.want("not idle for long enough", 5, 49, 1)
+}
+
 // The unit of a request on its way must not be given to another gateway.
 func TestSpentLeaseWaitsForItsLastRequest(t *testing.T) {
 	t.Parallel()
@@ -190,6 +266,43 @@ func TestSpentLeaseWaitsForItsLastRequest(t *testing.T) {
 	g.Release(t.Context(), slow) // never sent
 	g.reportLeases(t.Context())
 	f.want("given back", 2, 0, 0)
+}
+
+func TestLeaseEndsWithItsMonth(t *testing.T) {
+	t.Parallel()
+	for name, end := range map[string]func(*gateway, store.Customer){
+		"by a report":  func(g *gateway, _ store.Customer) { g.reportLeases(t.Context()) },
+		"by a request": func(g *gateway, c store.Customer) { g.serve(c, 1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.restoreTo(0)
+			g := newGateway(t, "a", redistest.URL(t), 50, &record{})
+			c := f.customer(plan(1000, 1000))
+			g.serve(c, 2)
+			id := g.leaseID(c)
+			// Move the month's end here rather than the clock, which would pass the
+			// deadline too.
+			g.leases.mu.Lock()
+			left := g.leases.current[c.ID].monthEnd.Sub(g.clk.Now())
+			if want := time.Until(time.Unix(f.period.end, 0)); (left - want).Abs() > time.Minute {
+				t.Errorf("the month ends in %v, want %v", left, want)
+			}
+			g.leases.current[c.ID].monthEnd = g.clk.Now()
+			g.leases.mu.Unlock()
+
+			end(g, c)
+			if g.leaseID(c) == id {
+				t.Fatal("the old month's lease is still in use")
+			}
+			if n := f.rdb.Exists(t.Context(), leasePrefix(f.id)+id).Val(); n != 0 {
+				t.Fatal("the old month's lease was not released")
+			}
+			if used, _ := f.counts(); used != 2 {
+				t.Fatalf("used = %d, want the 2 sent under the old lease", used)
+			}
+		})
+	}
 }
 
 func TestLostAcquireReply(t *testing.T) {
@@ -256,6 +369,44 @@ func TestPlanChangeWithALease(t *testing.T) {
 	}
 }
 
+func TestCloseReturnsEverything(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.restoreTo(0)
+	g := newGateway(t, "a", redistest.URL(t), 50, &record{})
+	c := f.customer(plan(1000, 1000))
+	g.serve(c, 3)
+	cutOff := g.expect(c, Allowed)
+	g.Close(t.Context())
+	f.want("closed with one request cut off", 4, 0, 0)
+	if _, err := g.Reserve(t.Context(), c); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err = %v after closing, want ErrUnavailable", err)
+	}
+	g.Release(t.Context(), cutOff)
+	g.reportLeases(t.Context())
+	g.Close(t.Context())
+	f.want("closed again", 4, 0, 0)
+}
+
+// A client that has left must not leave a lease behind that nobody gives back.
+func TestCloseWaitsForARunningRefill(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	rec := &record{wait: make(chan struct{})}
+	g := newGateway(t, "a", redistest.URL(t), 50, rec)
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := g.Reserve(gone, f.customer(plan(1000, 1000))); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	closed := make(chan struct{})
+	go func() { defer close(closed); g.Close(t.Context()) }()
+	eventually(t, "Close to start", g.leases.isClosed)
+	close(rec.wait)
+	<-closed
+	f.want("closed", 0, 0, 0)
+}
+
 func TestRunReportsLeases(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -298,4 +449,5 @@ func TestReportingStopsWhenRedisIsAway(t *testing.T) {
 	if n := len(g.leases.current); n != customers {
 		t.Fatalf("%d leases left after the outage, want %d", n, customers)
 	}
+	g.Close(t.Context())
 }

@@ -3,6 +3,7 @@ package quota
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -23,6 +24,7 @@ type lease struct {
 
 	deadline time.Time // not used from here on, well before Redis can expire it
 	monthEnd time.Time
+	lastUsed time.Time
 
 	busy bool // a call about it is running, so no other may start
 	gone bool // Redis no longer counts it
@@ -45,10 +47,12 @@ func (le *lease) remaining(perMonth int64) int64 {
 type leases struct {
 	opts BatchOptions
 
+	round     sync.Mutex // held for a whole round of reports; taken before mu
 	mu        sync.Mutex
 	current   map[string]*lease   // by customer; requests are served from these
 	finishing map[*lease]struct{} // no longer used, but not yet released
 	refills   map[string]*refill  // by customer
+	closed    bool
 }
 
 // refill is one attempt to get a customer a new lease, shared by every request
@@ -67,6 +71,14 @@ func newLeases(opts BatchOptions) *leases {
 		refills:   map[string]*refill{},
 	}
 }
+
+func (ls *leases) isClosed() bool {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	return ls.closed
+}
+
+var errClosed = errors.New("the gateway is stopping")
 
 // reserveLeased takes one request from the customer's lease and from the local
 // rate limit, or from neither.
@@ -109,6 +121,7 @@ func (l *Limiter) takeUnit(ctx context.Context, c store.Customer) (Reservation, 
 	now := l.clk.Now()
 	if le := ls.current[c.ID]; le != nil && le.usable(now) {
 		le.reserved++
+		le.lastUsed = now
 		return Reservation{
 			Decision: Allowed, Limit: c.Plan.PerMonth, Remaining: le.remaining(c.Plan.PerMonth),
 			customerID: c.ID, period: le.period, lease: le,
@@ -117,6 +130,11 @@ func (l *Limiter) takeUnit(ctx context.Context, c store.Customer) (Reservation, 
 	rf := ls.refills[c.ID]
 	if rf == nil {
 		rf = &refill{done: make(chan struct{})}
+		if ls.closed {
+			rf.err = fmt.Errorf("%w: %w", ErrUnavailable, errClosed)
+			close(rf.done)
+			return Reservation{}, rf
+		}
 		ls.refills[c.ID] = rf
 		// Shared, so one client leaving must not cancel it for the others.
 		go l.runRefill(context.WithoutCancel(ctx), c, rf)
@@ -181,11 +199,13 @@ func (l *Limiter) newLease(ctx context.Context, c store.Customer, rf *refill) (*
 		untilMonthEnds := time.Unix(p.end, 0).Sub(r.now)
 		switch r.status {
 		case statusOK:
+			now := l.clk.Now()
 			return &lease{
 				id: id, customer: c.ID, period: p, granted: r.granted, taken: r.taken,
 				// Counted from before the call, so a slow network only makes it earlier.
 				deadline: before.Add(opts.LeaseTime - opts.Margin),
-				monthEnd: l.clk.Now().Add(untilMonthEnds),
+				monthEnd: now.Add(untilMonthEnds),
+				lastUsed: now,
 			}, nil
 		case statusQuota:
 			rf.refused = &Reservation{Decision: QuotaExceeded, RetryAfter: untilMonthEnds}
