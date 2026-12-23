@@ -116,3 +116,118 @@ refused because their quota was used up, of the 3 whose limit is low enough.
 | batch | clean | 4 | 6524 | 2482 | 2482 | 0 | 0 | 3 | 0 | 117 | 0 | kill redis, pause postgres, stop gateway2, pause postgres, stop gateway1, pause redis |
 | batch | clean | 5 | 5335 | 2432 | 2432 | 0 | 0 | 2 | 0 | 77 | 0 | stop gateway1, kill redis, pause postgres, stop gateway3, pause postgres, pause redis |
 <!-- end of crash tests -->
+
+<!-- benchmarks: written by make bench, do not edit -->
+## Benchmarks
+
+```sh
+make bench REPEATS=5 RATE=1300 WARM_UP=3s MEASURE=10s CRASH_RUNS=10
+```
+
+- 2026-12-23 19:36 UTC, commit 35910ca, took 1h6m38s
+- 11th Gen Intel(R) Core(TM) i5-11320H @ 3.20GHz, windows/amd64, 8 CPU threads, Docker 29.1.3 with 8 CPUs and 8193212416 bytes of memory; go1.27.4
+- Everything runs on that one machine, the load generator included. It is a container beside
+  the gateways, so Docker's port forwarding is not measured.
+- Three gateways with the default settings from `.env.example`, except that each may only run
+  Go code on one CPU at a time (`GOMAXPROCS=1`). 30 customers share the traffic, unless a table
+  says otherwise.
+- The gateways write their access log, but Docker throws it away. Storing a line per request takes
+  Docker so much CPU time that it would disturb what is measured.
+- *Busy*: 96 clients that each send their next request once the last is answered. This shows the
+  most that the setup can do. The gateways then used 2.06 to 2.34 CPUs together.
+- p50 and p99 are from a *fixed rate* of 1300 requests/s, at random moments that are the same for
+  every setup. They count from when a request was due, so waiting behind a stall is included, and
+  so is the generator's own delay (99% of the requests were sent within 5.78 ms, in the worst run).
+- 3s of warm-up, then 10s measured. Each number is the median of 5, with the lowest and highest.
+  The setups took turns, with new gateways and an empty Redis each time.
+- In every measurement all requests were answered with 200, reached a backend exactly once, and
+  were billed exactly (if there was a gateway).
+- A Redis call is one script. It is counted by Redis, and includes reports and heartbeats. Without
+  added delay, a round trip from the generator to Redis took 0.25 ms at most (median of 101).
+
+### Quota modes
+
+Batch mode has its default settings: batches of 50, reported every second.
+
+| Setup | Requests/s, busy | p50, ms | p99, ms | Redis calls per request | The same, busy | Gateway CPU per request, busy, µs | Redis CPU per request, busy, µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| simple | 3313 (3076 to 3369) | 2.86 (2.82 to 2.92) | 9.57 (8.60 to 12.08) | 1.000 (1.000 to 1.000) | 1.000 (0.999 to 1.000) | 689 (678 to 729) | 96.1 (94.8 to 103.2) |
+| batch | 3739 (3511 to 3826) | 2.32 (2.27 to 2.40) | 7.72 (7.45 to 16.66) | 0.111 (0.109 to 0.111) | 0.064 (0.063 to 0.065) | 618 (606 to 649) | 14.5 (14.0 to 16.1) |
+
+### Quota modes, with a Redis that is further away
+
+**Added delay:** a proxy between the gateways and Redis holds back every reply for 2 ms, as
+if Redis were on another machine. A round trip then took 2.69 to 3.16 ms (lowest and highest median of 101).
+
+| Setup | Requests/s, busy | p50, ms | p99, ms | Redis calls per request | The same, busy | Gateway CPU per request, busy, µs | Redis CPU per request, busy, µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| simple | 2837 (1295 to 2879) | 6.02 (5.88 to 8.93) | 14.37 (13.39 to 52.31) | 1.000 (1.000 to 1.002) | 1.000 (0.998 to 1.000) | 759 (752 to 1592) | 110.7 (109.9 to 202.1) |
+| batch | 3728 (3622 to 3750) | 2.39 (2.25 to 2.50) | 12.74 (9.75 to 21.30) | 0.110 (0.108 to 0.111) | 0.064 (0.063 to 0.064) | 621 (612 to 624) | 15.8 (15.7 to 15.9) |
+
+### Batch settings
+
+How many requests a gateway borrows at once, and how often it reports what it used.
+
+| Setup | Requests/s, busy | p50, ms | p99, ms | Redis calls per request | The same, busy | Gateway CPU per request, busy, µs | Redis CPU per request, busy, µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| batches of 10, every 1 s | 3551 (3300 to 3678) | 2.35 (2.32 to 2.40) | 7.92 (7.64 to 8.20) | 0.265 (0.263 to 0.265) | 0.223 (0.222 to 0.225) | 655 (627 to 686) | 43.6 (41.3 to 46.5) |
+| batches of 50, every 1 s (default) | 3739 (3511 to 3826) | 2.32 (2.27 to 2.40) | 7.72 (7.45 to 16.66) | 0.111 (0.109 to 0.111) | 0.064 (0.063 to 0.065) | 618 (606 to 649) | 14.5 (14.0 to 16.1) |
+| batches of 200, every 1 s | 3792 (3697 to 3875) | 2.27 (2.21 to 2.34) | 8.14 (7.49 to 16.33) | 0.082 (0.081 to 0.083) | 0.034 (0.033 to 0.035) | 609 (601 to 624) | 7.5 (7.2 to 7.5) |
+| batches of 50, every 0.2 s | 3597 (3552 to 3754) | 2.35 (2.23 to 2.43) | 8.01 (7.83 to 22.08) | 0.382 (0.375 to 0.383) | 0.162 (0.157 to 0.163) | 642 (620 to 652) | 27.1 (25.0 to 27.3) |
+| batches of 50, every 5 s | 3697 (2943 to 3835) | 2.27 (2.25 to 2.84) | 7.15 (6.55 to 38.94) | 0.056 (0.055 to 0.056) | 0.044 (0.044 to 0.046) | 622 (606 to 770) | 12.2 (11.6 to 17.5) |
+
+### Batch settings, with a Redis that is further away
+
+**Added delay:** 2 ms, as above.
+
+| Setup | p50, ms | p99, ms | Redis calls per request |
+| --- | ---: | ---: | ---: |
+| batches of 10, every 1 s | 2.70 (2.49 to 3.62) | 15.01 (12.45 to 23.44) | 0.263 (0.262 to 0.264) |
+| batches of 50, every 1 s (default) | 2.39 (2.25 to 2.50) | 12.74 (9.75 to 21.30) | 0.110 (0.108 to 0.111) |
+| batches of 200, every 1 s | 2.27 (2.19 to 2.65) | 8.02 (7.46 to 11.47) | 0.074 (0.073 to 0.074) |
+| batches of 50, every 0.2 s | 2.40 (2.27 to 2.55) | 10.87 (9.56 to 11.75) | 0.381 (0.376 to 0.385) |
+| batches of 50, every 5 s | 2.24 (2.20 to 2.35) | 9.55 (9.18 to 10.23) | 0.058 (0.057 to 0.058) |
+
+### Many quiet customers
+
+The same traffic from more customers, so that each of them sends less. Every gateway holds a
+lease for each active customer and reports it every second, whether or not it was used. With
+1000 customers the warm-up is at least 15 s, because a customer's first request costs more.
+
+| Setup | p50, ms | p99, ms | Redis calls per request |
+| --- | ---: | ---: | ---: |
+| simple, 30 customers | 2.86 (2.82 to 2.92) | 9.57 (8.60 to 12.08) | 1.000 (1.000 to 1.000) |
+| batch, 30 customers | 2.32 (2.27 to 2.40) | 7.72 (7.45 to 16.66) | 0.111 (0.109 to 0.111) |
+| simple, 1000 customers | 3.24 (3.19 to 3.54) | 15.45 (13.52 to 18.94) | 1.000 (0.999 to 1.000) |
+| batch, 1000 customers | 3.14 (2.95 to 3.63) | 23.74 (21.72 to 44.54) | 2.218 (2.178 to 2.246) |
+
+### Connections to backends
+
+The gateway opens a new connection for every request, because Go would otherwise send some
+requests a second time by itself. This is what that costs, in simple mode. The gateways reach
+the backends by name, so each connection also needs a DNS lookup, which Docker answers. The last
+row sends the load to the backends without a gateway, over connections that stay open: it shows
+what the load generator and the machine can do.
+
+| Setup | Requests/s, busy | p50, ms | p99, ms | Gateway CPU per request, busy, µs |
+| --- | ---: | ---: | ---: | ---: |
+| as it is | 3313 (3076 to 3369) | 2.86 (2.82 to 2.92) | 9.57 (8.60 to 12.08) | 689 (678 to 729) |
+| backends by IP address, so no DNS lookup | 3632 (3443 to 3734) | 2.01 (1.93 to 2.04) | 4.77 (4.27 to 19.91) | 631 (612 to 648) |
+| keep-alives on (unsafe, not an option) | 5826 (5038 to 5918) | 1.53 (1.51 to 1.53) | 2.97 (2.92 to 4.66) | 367 (362 to 411) |
+| no gateway | 35771 (34081 to 37266) | 0.73 (0.72 to 0.74) | 1.60 (1.57 to 1.66) | - |
+
+### Accuracy after crashes
+
+The crash runs of `make chaos` with other batch settings, seeds 1 to 10 for each. The gateways
+have all their other settings at the defaults and may use every CPU. *Over the limit* adds up what
+customers got on top of their monthly limit, and shows the lowest and highest run.
+
+| Setup | Requests served | Billing error | Over the limit, per run | Most, one customer | Failed checks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| simple mode | 56656 | 1016 (1.793%) | median 16.0 (0 to 103) | 41 | 0 |
+| batches of 10, every 1 s | 57719 | 875 (1.516%) | median 31.0 (8 to 77) | 43 | 0 |
+| batches of 50, every 1 s (default) | 59356 | 1080 (1.820%) | median 52.5 (13 to 100) | 55 | 0 |
+| batches of 200, every 1 s | 62543 | 858 (1.372%) | median 57.0 (15 to 107) | 62 | 0 |
+| batches of 50, every 0.2 s | 58924 | 1027 (1.743%) | median 29.0 (3 to 76) | 36 | 0 |
+| batches of 50, every 5 s | 59114 | 845 (1.429%) | median 38.0 (5 to 98) | 47 | 0 |
+<!-- end of benchmarks -->
