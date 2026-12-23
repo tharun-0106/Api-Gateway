@@ -324,3 +324,25 @@ func TestConcurrentLeasesNeverPassTheLimit(t *testing.T) {
 		t.Fatalf("%d served, want %d", served, limit-300)
 	}
 }
+
+// Recorded requests may still be inside a live lease. Restoring must add only
+// those that Redis has no trace of.
+func TestRestoreDoesNotCountLeasedQuotaTwice(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.restoreTo(100)
+	o := batch(50)
+	id, _ := f.granted(1000, o)
+
+	f.restoreTo(130) // 30 sent under the lease and recorded, but not reported
+	f.want("covered by the lease", 100, 50, 1)
+	f.reportTotal(id, 30, o)
+	f.want("reported", 130, 20, 1)
+
+	f.restoreTo(160) // 10 more than Redis can account for
+	f.want("beyond the lease", 140, 20, 1)
+	f.restoreTo(160)
+	f.want("restored again", 140, 20, 1)
+	f.releaseWith(id, 30, o)
+	f.want("released", 140, 0, 0)
+}

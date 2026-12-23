@@ -101,7 +101,7 @@ func (s scripts) reserve(ctx context.Context, customerID string, p Period, plan 
 	return reserveReply{}, fmt.Errorf("reserve quota: unexpected reply %v", v)
 }
 
-// restore raises the customer's count to at least used, the recorded total.
+// restore makes Redis count at least used, the recorded total.
 func (s scripts) restore(ctx context.Context, customerID string, p Period, used int64) error {
 	ctx, cancel := s.callContext(ctx)
 	defer cancel()
