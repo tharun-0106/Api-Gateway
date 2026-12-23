@@ -22,6 +22,8 @@ func TestExport(t *testing.T) {
 	m.RedisCall("reserve", errors.New("down"))
 	m.Decision("allowed")
 	m.UsageWrite(nil)
+	m.Lease("reclaimed", 3)
+	m.WatchGateways(func() int64 { return 2 })
 
 	rec := httptest.NewRecorder()
 	m.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
@@ -39,6 +41,8 @@ func TestExport(t *testing.T) {
 		`gateway_quota_decisions_total{decision="allowed"} 1`,
 		`gateway_usage_writes_total{result="ok"} 1`,
 		`gateway_usage_unwritten_requests 12`,
+		`gateway_leases_total{event="reclaimed"} 3`,
+		`gateway_live_gateways 2`,
 		`gateway_backend_healthy{backend="b1:80"} 1`,
 		`gateway_backend_healthy{backend="b2:80"} 0`,
 		`gateway_backend_active_requests{backend="b1:80"} 3`,

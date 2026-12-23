@@ -195,10 +195,12 @@ func (l *Limiter) newLease(ctx context.Context, c store.Customer, rf *refill) (*
 			// The gateway that lost the lease may have recorded requests in
 			// Postgres that it never reported here.
 			l.noteBehind(c.ID, p)
+			l.leaseEvent("reclaimed", r.reclaimed)
 		}
 		untilMonthEnds := time.Unix(p.end, 0).Sub(r.now)
 		switch r.status {
 		case statusOK:
+			l.leaseEvent("granted", 1)
 			now := l.clk.Now()
 			return &lease{
 				id: id, customer: c.ID, period: p, granted: r.granted, taken: r.taken,
@@ -226,6 +228,12 @@ func (l *Limiter) newLease(ctx context.Context, c store.Customer, rf *refill) (*
 		}
 	}
 	return nil, fmt.Errorf("%w: quota state kept changing", ErrUnavailable)
+}
+
+func (l *Limiter) leaseEvent(event string, n int64) {
+	if l.onLease != nil {
+		l.onLease(event, n)
+	}
 }
 
 // retire stops using the customer's lease and releases it, unless some of its
@@ -286,5 +294,6 @@ func (l *Limiter) dropLocked(le *lease) {
 		delete(ls.current, le.customer)
 	}
 	l.noteBehind(le.customer, le.period)
+	l.leaseEvent("rejected", 1)
 	l.log.Warn("lease lost", "customer_id", le.customer, "period", le.period.Name, "granted", le.granted, "sent", le.sent)
 }

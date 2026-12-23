@@ -23,6 +23,7 @@ type Metrics struct {
 	redisCalls  *prometheus.CounterVec
 	decisions   *prometheus.CounterVec
 	usageWrites *prometheus.CounterVec
+	leases      *prometheus.CounterVec
 }
 
 // New returns metrics that read the backends' state and the number of unwritten
@@ -47,9 +48,13 @@ func New(backends func() []balancer.Status, unwritten func() int64) *Metrics {
 		usageWrites: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gateway_usage_writes_total", Help: "Writes of usage totals to Postgres by result (ok or error).",
 		}, []string{"result"}),
+		leases: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_leases_total",
+			Help: "Leases by event. granted: to this gateway. reclaimed: expired ones it closed, of any gateway. rejected: its own that Redis no longer accepted.",
+		}, []string{"event"}),
 	}
 	m.registry.MustRegister(
-		m.requests, m.duration, m.redisCalls, m.decisions, m.usageWrites,
+		m.requests, m.duration, m.redisCalls, m.decisions, m.usageWrites, m.leases,
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name: "gateway_usage_unwritten_requests", Help: "Counted requests not yet in Postgres. A crash now would lose them.",
 		}, func() float64 { return float64(unwritten()) }),
@@ -81,6 +86,16 @@ func (m *Metrics) Decision(decision string) { m.decisions.WithLabelValues(decisi
 
 // UsageWrite records one write of usage totals.
 func (m *Metrics) UsageWrite(err error) { m.usageWrites.WithLabelValues(result(err)).Inc() }
+
+// Lease records something that happened to n leases.
+func (m *Metrics) Lease(event string, n int64) { m.leases.WithLabelValues(event).Add(float64(n)) }
+
+// WatchGateways exports how many live gateways this one counts.
+func (m *Metrics) WatchGateways(count func() int64) {
+	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "gateway_live_gateways", Help: "Gateways that share the per-minute limits, this one included.",
+	}, func() float64 { return float64(count()) }))
+}
 
 func result(err error) string {
 	if err != nil {

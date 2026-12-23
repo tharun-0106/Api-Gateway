@@ -30,9 +30,10 @@ type Options struct {
 	// asks Redis.
 	Batch *BatchOptions
 
-	// For metrics; either may be nil.
+	// For metrics; each may be nil. They must not block.
 	OnCall     func(script string, err error)
 	OnDecision func(decision string)
+	OnLease    func(event string, leases int64)
 }
 
 // Unknown is Reservation.Remaining when quota could not be checked.
@@ -77,6 +78,7 @@ type Limiter struct {
 	leases  *leases // nil: ask Redis for every request
 	open    bool
 	decided func(decision string)
+	onLease func(event string, leases int64)
 	total   Total
 	clk     clock.Clock
 	log     *slog.Logger
@@ -115,6 +117,7 @@ func NewLimiter(rdb *redis.Client, opts Options, total Total, clk clock.Clock, l
 		scripts:     scripts{rdb: rdb, timeout: opts.Timeout, onCall: opts.OnCall},
 		open:        opts.Open,
 		decided:     opts.OnDecision,
+		onLease:     opts.OnLease,
 		total:       total,
 		clk:         clk,
 		log:         log,
@@ -253,7 +256,10 @@ func (l *Limiter) CatchUp(ctx context.Context) {
 		var err error
 		if l.leases != nil {
 			// Unused quota in an expired lease would hide missing requests.
-			_, err = l.scripts.reclaim(ctx, k.customer, p)
+			var n int64
+			if n, err = l.scripts.reclaim(ctx, k.customer, p); n > 0 {
+				l.leaseEvent("reclaimed", n)
+			}
 		}
 		var used, leased int64
 		if err == nil {
