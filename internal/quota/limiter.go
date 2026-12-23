@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +19,18 @@ import (
 // ErrUnavailable means quota could not be checked: Redis is unreachable, or it
 // lost the customer's quota and Postgres cannot say what it was.
 var ErrUnavailable = errors.New("quota unavailable")
+
+// Options are the limiter's settings.
+type Options struct {
+	Timeout time.Duration // for each Redis call
+	// Open allows requests when quota cannot be checked, instead of refusing
+	// them. They are still counted for billing, and limited per minute within
+	// this gateway.
+	Open bool
+}
+
+// Unknown is Reservation.Remaining when quota could not be checked.
+const Unknown = -1
 
 // rebuildRetry is how long a failed rebuild is remembered. Without it, every
 // request would wait for its own Postgres timeout while Postgres is down.
@@ -39,12 +52,12 @@ const (
 type Reservation struct {
 	Decision   Decision
 	Limit      int64         // requests per month
-	Remaining  int64         // left this month
+	Remaining  int64         // left this month, or Unknown
 	RetryAfter time.Duration // when a refused request could succeed
 
 	customerID string
 	period     Period
-	gen        string
+	gen        string // empty if nothing was reserved in Redis
 }
 
 // Period is the month this request counts toward, fixed when it was reserved.
@@ -53,15 +66,18 @@ func (r Reservation) Period() string { return r.period.Name }
 // Limiter enforces plans with one Redis script per request.
 type Limiter struct {
 	scripts scripts
+	open    bool
 	total   Total
 	clk     clock.Clock
 	log     *slog.Logger
 
 	period atomic.Pointer[Period] // Redis's current month, as last seen
 	down   atomic.Bool            // so an outage is logged once, not per request
+	local  *buckets               // rate limits while Redis is unreachable
 
 	mu       sync.Mutex
 	rebuilds map[rebuildKey]*rebuild
+	behind   map[rebuildKey]Period // requests were sent that Redis does not count
 }
 
 type rebuildKey struct{ customer, period string }
@@ -75,13 +91,16 @@ type rebuild struct {
 }
 
 // NewLimiter returns a limiter over rdb, which rebuilds missing quota from total.
-func NewLimiter(rdb *redis.Client, timeout time.Duration, total Total, clk clock.Clock, log *slog.Logger) *Limiter {
+func NewLimiter(rdb *redis.Client, opts Options, total Total, clk clock.Clock, log *slog.Logger) *Limiter {
 	l := &Limiter{
-		scripts:  scripts{rdb: rdb, timeout: timeout},
+		scripts:  scripts{rdb: rdb, timeout: opts.Timeout},
+		open:     opts.Open,
 		total:    total,
 		clk:      clk,
 		log:      log,
+		local:    newBuckets(clk),
 		rebuilds: map[rebuildKey]*rebuild{},
+		behind:   map[rebuildKey]Period{},
 	}
 	p := PeriodAt(clk.Now()) // a first guess; Redis corrects it
 	l.period.Store(&p)
@@ -90,7 +109,28 @@ func NewLimiter(rdb *redis.Client, timeout time.Duration, total Total, clk clock
 
 // Reserve takes one request from the customer's quota and rate limit, or says
 // why not. The error is ErrUnavailable, or the context's if the client left.
+// With Options.Open there is no ErrUnavailable: the request is allowed.
 func (l *Limiter) Reserve(ctx context.Context, c store.Customer) (Reservation, error) {
+	r, err := l.reserve(ctx, c)
+	if l.open && errors.Is(err, ErrUnavailable) {
+		return l.unchecked(c), nil
+	}
+	return r, err
+}
+
+// unchecked decides without Redis: only the local rate limit applies.
+func (l *Limiter) unchecked(c store.Customer) Reservation {
+	r := Reservation{
+		Decision: Allowed, Limit: c.Plan.PerMonth, Remaining: Unknown,
+		customerID: c.ID, period: PeriodAt(l.clk.Now()),
+	}
+	if wait := l.local.take(c.ID, c.Plan.PerMinute); wait > 0 {
+		r.Decision, r.RetryAfter = RateLimited, wait
+	}
+	return r
+}
+
+func (l *Limiter) reserve(ctx context.Context, c store.Customer) (Reservation, error) {
 	// Normally one round. A new month and a missing quota each add one, and
 	// both can happen together.
 	for range 4 {
@@ -125,6 +165,46 @@ func (l *Limiter) Reserve(ctx context.Context, c store.Customer) (Reservation, e
 		}
 	}
 	return Reservation{}, fmt.Errorf("%w: quota state kept changing", ErrUnavailable)
+}
+
+// Sent notes that r's request went to a backend. Call it after the request has
+// been counted. If Redis was not asked about it, Redis has to learn of it later.
+func (l *Limiter) Sent(r Reservation) {
+	if r.gen != "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.behind[rebuildKey{r.customerID, r.period.Name}] = r.period
+}
+
+// CatchUp raises Redis's counts to the usage record for customers whose
+// requests were sent without asking Redis. If Redis was only unreachable it
+// comes back with its old data, so nothing would trigger a rebuild, and the
+// customer would keep that much extra quota for the rest of the month.
+func (l *Limiter) CatchUp(ctx context.Context) {
+	l.mu.Lock()
+	behind := maps.Clone(l.behind)
+	l.mu.Unlock()
+	if len(behind) == 0 || l.scripts.ping(ctx) != nil {
+		return
+	}
+	for k, p := range behind {
+		// Cleared before the record is read: a request sent after that sets it
+		// again, so it cannot be missed.
+		l.mu.Lock()
+		delete(l.behind, k)
+		l.mu.Unlock()
+		used, err := l.restore(ctx, k.customer, p)
+		if err != nil {
+			l.mu.Lock()
+			l.behind[k] = p
+			l.mu.Unlock()
+			l.log.Warn("cannot add usage from the outage to Redis; will retry", "err", err, "customer_id", k.customer)
+			return
+		}
+		l.log.Info("usage from the outage added to Redis", "customer_id", k.customer, "period", p.Name, "used", used)
+	}
 }
 
 // Release gives back a reservation whose request was never sent. If it fails,
@@ -207,12 +287,15 @@ func (l *Limiter) Run(ctx context.Context) {
 			return
 		case <-t.C():
 			l.sweep()
+			l.CatchUp(ctx)
 		}
 	}
 }
 
-// sweep forgets failed rebuilds that nobody has asked for again.
+// sweep forgets failed rebuilds that nobody has asked for again, and local
+// buckets that are full.
 func (l *Limiter) sweep() {
+	l.local.sweep()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for k, rb := range l.rebuilds {

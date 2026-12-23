@@ -88,7 +88,10 @@ func build(cfg config.Config, log *slog.Logger, clk clock.Clock, st *store.Store
 	g.usage = usage.New(st.RecordUsage, clk, log)
 	var limited http.Handler = p
 	if rdb != nil {
-		g.limiter = quota.NewLimiter(rdb, cfg.RedisTimeout, g.recordedUsage, clk, log)
+		g.limiter = quota.NewLimiter(rdb, quota.Options{
+			Timeout: cfg.RedisTimeout,
+			Open:    cfg.QuotaOnRedisDown == config.RedisDownOpen,
+		}, g.recordedUsage, clk, log)
 		limited = quota.Middleware(g.limiter, g.usage.Add)(p)
 	}
 
@@ -185,6 +188,8 @@ func (g *Gateway) shutdown(publicSrv, adminSrv *http.Server) error {
 	defer cancelDrain()
 	if err := g.usage.Drain(drainCtx); err != nil {
 		errs = append(errs, fmt.Errorf("usage of %d requests is lost: %w", g.usage.Unwritten(), err))
+	} else if g.limiter != nil {
+		g.limiter.CatchUp(drainCtx) // no other gateway knows what this one let through
 	}
 
 	adminCtx, cancelAdmin := context.WithTimeout(context.Background(), adminTimeout)

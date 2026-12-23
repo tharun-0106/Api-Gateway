@@ -200,3 +200,41 @@ func TestQuotaIsRebuiltWhenRedisIsEmptied(t *testing.T) {
 	c.emptyRedis()
 	send(3, "7")
 }
+
+// With "open", an outage of Redis costs no requests and loses no usage, and the
+// quota is right again afterwards.
+func TestOpenThroughARedisOutage(t *testing.T) {
+	t.Parallel()
+	relay := redistest.NewRelay(t)
+	c := newCluster(t, 1, 1000, 100, 0, map[string]string{
+		"REDIS_URL": relay.URL, "REDIS_TIMEOUT": "1s", "QUOTA_ON_REDIS_DOWN": "open",
+	})
+	send := func(id string) http.Header {
+		t.Helper()
+		code, h, err := c.send(0, id)
+		if err != nil || code != http.StatusOK {
+			t.Fatalf("request %s: %d, %v; want 200", id, code, err)
+		}
+		return h
+	}
+	send("before")
+	relay.Cut()
+	for i := range 4 {
+		h := send(fmt.Sprint("during-", i))
+		if h.Get("X-Quota-Limit") != "100" || h.Get("X-Quota-Remaining") != "" {
+			t.Fatalf("headers during the outage: %v; want the limit, and no guess of what remains", h)
+		}
+	}
+	relay.Restore()
+	waitFor(t, "Redis to count the outage", func() bool {
+		n, _ := c.rdb.HGet(t.Context(), "quota:{"+c.customer.ID+"}:"+c.period, "used").Int()
+		return n == 5
+	})
+	if h := send("after"); h.Get("X-Quota-Remaining") != "94" {
+		t.Fatalf("%s remaining after the outage, want 94", h.Get("X-Quota-Remaining"))
+	}
+	c.stopAll()
+	if got, n := c.received(), c.recorded(); got != 6 || n != 6 {
+		t.Fatalf("%d received, %d recorded; want 6 and 6", got, n)
+	}
+}

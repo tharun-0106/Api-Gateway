@@ -37,7 +37,9 @@ func Middleware(l *Limiter, count func(customerID, period string)) func(http.Han
 			}
 
 			w.Header().Set(proxy.QuotaLimitHeader, strconv.FormatInt(res.Limit, 10))
-			w.Header().Set(proxy.QuotaRemainingHeader, strconv.FormatInt(res.Remaining, 10))
+			if res.Remaining != Unknown {
+				w.Header().Set(proxy.QuotaRemainingHeader, strconv.FormatInt(res.Remaining, 10))
+			}
 			if res.Decision != Allowed {
 				msg := "monthly quota exceeded"
 				if res.Decision == RateLimited {
@@ -58,6 +60,7 @@ func Middleware(l *Limiter, count func(customerID, period string)) func(http.Han
 			next.ServeHTTP(w, r.WithContext(proxy.OnSend(r.Context(), func() {
 				if !sent.Swap(true) {
 					count(c.ID, res.Period())
+					l.Sent(res)
 				}
 			})))
 		})

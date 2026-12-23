@@ -115,6 +115,12 @@ func (s scripts) release(ctx context.Context, customerID string, p Period, gen s
 	return nil
 }
 
+func (s scripts) ping(ctx context.Context) error {
+	ctx, cancel := s.callContext(ctx)
+	defer cancel()
+	return s.rdb.Ping(ctx).Err()
+}
+
 // callContext bounds one call. It is detached from the client's request: if the
 // client left halfway through, the gateway could not tell whether the script
 // had run.

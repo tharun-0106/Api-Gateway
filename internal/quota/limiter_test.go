@@ -53,9 +53,14 @@ func (r *record) count() int {
 // gateway whose own clock has the wrong month.
 func newLimiter(t *testing.T, redisURL string, rec *record) (*Limiter, *clock.Fake) {
 	t.Helper()
+	return newLimiterWith(t, redisURL, rec, Options{Timeout: 5 * time.Second})
+}
+
+func newLimiterWith(t *testing.T, redisURL string, rec *record, opts Options) (*Limiter, *clock.Fake) {
+	t.Helper()
 	clk := clock.NewFake(time.Date(2031, 5, 1, 0, 0, 0, 0, time.UTC))
-	rdb := open(t, redisURL, 5*time.Second)
-	return NewLimiter(rdb, 5*time.Second, rec.total, clk, slog.New(slog.DiscardHandler)), clk
+	rdb := open(t, redisURL, opts.Timeout)
+	return NewLimiter(rdb, opts, rec.total, clk, slog.New(slog.DiscardHandler)), clk
 }
 
 func (f *fixture) customer(p store.Plan) store.Customer {
@@ -232,5 +237,100 @@ func TestUnreachableRedisIsUnavailable(t *testing.T) {
 	relay.Restore()
 	if r, err := l.Reserve(t.Context(), c); err != nil || r.Decision != Allowed {
 		t.Fatalf("after Redis came back: %+v, %v", r, err)
+	}
+}
+
+func TestOpenAllowsWithinTheLocalRateLimit(t *testing.T) {
+	t.Parallel()
+	for name, broken := range map[string]func(*redistest.Relay, *record){
+		"Redis is unreachable": func(r *redistest.Relay, _ *record) { r.Cut() },
+		"Redis is empty and Postgres is down": func(_ *redistest.Relay, rec *record) {
+			rec.set(0, errors.New("postgres is down"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			relay, rec := redistest.NewRelay(t), &record{}
+			broken(relay, rec)
+			l, clk := newLimiterWith(t, relay.URL, rec, Options{Timeout: 5 * time.Second, Open: true})
+			c := f.customer(plan(3, 1)) // the monthly limit cannot be enforced now
+			for i := range 3 {
+				r, err := l.Reserve(t.Context(), c)
+				if err != nil || r.Decision != Allowed || r.Remaining != Unknown {
+					t.Fatalf("request %d: %+v, %v; want allowed with unknown remaining", i+1, r, err)
+				}
+				if want := PeriodAt(clk.Now()).Name; r.Period() != want {
+					t.Fatalf("counted toward %s, want the gateway's own month %s", r.Period(), want)
+				}
+			}
+			r, err := l.Reserve(t.Context(), c)
+			if err != nil || r.Decision != RateLimited || r.RetryAfter != 20*time.Second {
+				t.Fatalf("fourth request: %+v, %v; want rate limited for 20 s", r, err)
+			}
+		})
+	}
+}
+
+func TestUsageFromAnOutageReachesRedis(t *testing.T) {
+	t.Parallel()
+	for name, fail := range map[string]func(*redistest.Relay){
+		"Redis was cut off": (*redistest.Relay).Cut,
+		// The scripts ran but nobody heard back, so Redis has counted these
+		// requests already. They must not be added a second time.
+		"only replies were lost": (*redistest.Relay).Mute,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			relay, rec := redistest.NewRelay(t), &record{}
+			l, _ := newLimiterWith(t, relay.URL, rec, Options{Timeout: 300 * time.Millisecond, Open: true})
+			// Without Redis the gateway goes by its own clock, so set it right.
+			l.clk = clock.NewFake(time.Unix(f.period.start, 0).Add(time.Hour))
+			c := f.customer(plan(1000, 100))
+			sent := int64(0)
+			serve := func(n int) {
+				t.Helper()
+				for range n {
+					r, err := l.Reserve(t.Context(), c)
+					if err != nil || r.Decision != Allowed {
+						t.Fatalf("got %+v, %v", r, err)
+					}
+					sent++
+					rec.set(sent, nil)
+					l.Sent(r)
+				}
+			}
+			serve(2)
+			fail(relay)
+			serve(3)
+			l.CatchUp(t.Context()) // Redis is still away: nothing happens
+			relay.Restore()
+			l.CatchUp(t.Context())
+			if n := f.used(); n != 5 {
+				t.Fatalf("Redis counts %d after the outage, want all 5", n)
+			}
+			serve(1)
+			reads := rec.count()
+			l.CatchUp(t.Context())
+			if rec.count() != reads || f.used() != 6 {
+				t.Fatalf("caught up again with nothing to do; used = %d, want 6", f.used())
+			}
+		})
+	}
+}
+
+func TestCatchUpRetriesWhenPostgresFails(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.restoreTo(1)
+	rec := &record{err: errors.New("postgres is down")}
+	l, _ := newLimiter(t, redistest.URL(t), rec)
+	l.Sent(Reservation{customerID: f.id, period: f.period})
+	l.CatchUp(t.Context())
+	rec.set(9, nil)
+	l.CatchUp(t.Context())
+	if n := f.used(); n != 9 {
+		t.Fatalf("used = %d, want 9 once Postgres answered", n)
 	}
 }
