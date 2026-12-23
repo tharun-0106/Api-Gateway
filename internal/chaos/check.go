@@ -60,6 +60,7 @@ type Judged struct {
 
 	Over      int64 // most requests over the limit that a customer got
 	OverBound int64 // the bound for that customer
+	OverAll   int64 // requests over the limit of all customers together
 	RanOut    int   // customers who were refused; without any, Over says nothing
 
 	StaleLease int64 // requests served from leases that were lost
@@ -281,6 +282,7 @@ func (o *Observed) checkLimits(j *Judged, bySession [][]Request, lost [][]int64)
 		if over > bound {
 			j.Violations.add(CheckOverLimit, "customer %d was served %d of %d; at most %d more are explained", c+1, served, customer.Limit, bound)
 		}
+		j.OverAll += max(0, over)
 		if over = max(0, over); first || over > j.Over || over == j.Over && bound < j.OverBound {
 			j.Over, j.OverBound, first = over, bound, false
 		}

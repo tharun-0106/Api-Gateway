@@ -36,6 +36,8 @@ type Config struct {
 	Rate    float64 // requests per second, for the loads at a fixed rate
 	WarmUp  time.Duration
 	Measure time.Duration
+	// CrashRuns is how many crash runs each batch setting gets; 0 leaves them out.
+	CrashRuns int
 }
 
 // Kind is a kind of load.

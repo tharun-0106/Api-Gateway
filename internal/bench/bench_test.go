@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"api-gateway/internal/chaos"
 	"api-gateway/internal/load"
 	"api-gateway/internal/stack"
 )
@@ -104,6 +105,29 @@ func TestRoundTripsAreKeptApart(t *testing.T) {
 	text := (&Report{Measured: m}).Markdown()
 	if !strings.Contains(text, "to Redis took 0.30 ms at most") || !strings.Contains(text, "then took 2.40 to 2.60 ms") {
 		t.Errorf("wrong round trips:\n%s", text)
+	}
+}
+
+func TestCrashTable(t *testing.T) {
+	bad := &chaos.Result{Seed: 2, Judged: chaos.Judged{Served: 100, BillingError: 3, Over: 5, OverAll: 8}}
+	bad.Violations = chaos.Violations{
+		Count: map[chaos.Check]int{chaos.CheckBilling: 1}, First: map[chaos.Check]string{chaos.CheckBilling: "lost 3"},
+	}
+	c := Crashes{"simple": {{Seed: 1, Judged: chaos.Judged{Served: 100, BillingError: 1, Over: 2, OverAll: 2}}, bad}}
+	text := (&Report{Crashes: c, Config: Config{CrashRuns: 2}}).Markdown()
+	for _, want := range []string{
+		"| simple mode | 200 | 4 (2.000%) | median 5.0 (2 to 8) | 5 | 1 |",
+		"- simple mode, seed 2: \"billing error within its bound\" failed (1): lost 3",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("no %q in\n%s", want, text)
+		}
+	}
+	if len(c.Failed()) != 1 {
+		t.Errorf("failed: %v", c.Failed())
+	}
+	if strings.Contains((&Report{}).Markdown(), "Accuracy") {
+		t.Error("a table without crash runs")
 	}
 }
 

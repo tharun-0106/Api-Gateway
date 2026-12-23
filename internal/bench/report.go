@@ -20,6 +20,7 @@ type Report struct {
 	Took     time.Duration
 	Config   Config
 	Measured Measured
+	Crashes  Crashes
 	Repeated []string
 }
 
@@ -185,6 +186,7 @@ func (r *Report) Markdown() string {
 	for _, t := range tables {
 		t.write(p, m)
 	}
+	r.Crashes.write(p, r.Config.CrashRuns)
 	return b.String()
 }
 

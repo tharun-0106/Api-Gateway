@@ -213,6 +213,21 @@ func TestRanOut(t *testing.T) {
 	}
 }
 
+func TestOverTheLimitAddsUpCustomers(t *testing.T) {
+	o := observed()
+	o.Customers[0].Limit = 195 // 199 were served
+	o.Customers = append(o.Customers, Customer{ID: "zeta", Limit: 1000}, Customer{ID: "nova", Limit: 7})
+	for i := range 9 {
+		r := o.Requests[i]
+		r.ID, r.Customer = fmt.Sprintf("nova-%d", i), 2
+		o.Requests = append(o.Requests, r)
+		o.Delivered[r.ID] = 1
+	}
+	if j, err := judge(o); err != nil || j.Over != 4 || j.OverAll != 4+2 {
+		t.Fatalf("got %+v, %v", j, err)
+	}
+}
+
 func TestUnknownRequestIsAnError(t *testing.T) {
 	o := observed()
 	o.Delivered["someone-else"] = 1

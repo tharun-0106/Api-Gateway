@@ -15,19 +15,10 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"api-gateway/internal/chaos"
 	"api-gateway/internal/stack"
-)
-
-const (
-	// tries is how many runs a broken gateway gets to be noticed.
-	tries = 3
-	// attempts is how often a job is begun if it breaks off, for example because
-	// Docker does not answer. A job that ends with a failed check has not broken off.
-	attempts = 2
 )
 
 func main() {
@@ -66,24 +57,24 @@ func run(ctx context.Context, runs int, seed uint64, stacks int, only, out strin
 		return false, err
 	}
 
-	todo := slices.DeleteFunc(jobs(runs, seed), func(j *job) bool { return !strings.Contains(j.name(), only) })
+	todo := slices.DeleteFunc(jobs(runs, seed), func(j *chaos.Job) bool { return !strings.Contains(j.Name(), only) })
 	if len(todo) == 0 {
 		return false, fmt.Errorf("no run is called %q", only)
 	}
-	if err := runAll(ctx, stacks, todo); err != nil {
+	if err := chaos.RunJobs(ctx, ".", stacks, todo); err != nil {
 		return false, err
 	}
 	for _, j := range todo {
 		switch {
-		case j.caught != nil:
-			report.Broken = append(report.Broken, *j.caught)
-		case j.result != nil:
-			report.Results = append(report.Results, j.result)
+		case j.Caught != nil:
+			report.Broken = append(report.Broken, *j.Caught)
+		case j.Result != nil:
+			report.Results = append(report.Results, j.Result)
 		}
-		if n := len(j.broke); n > 0 && n < attempts {
-			report.Repeated = append(report.Repeated, j.broke[0].Error())
-		} else if n > 0 {
-			report.Incomplete = append(report.Incomplete, errors.Join(j.broke...).Error())
+		if why, repeated := j.Interrupted(); repeated {
+			report.Repeated = append(report.Repeated, why)
+		} else if why != "" {
+			report.Incomplete = append(report.Incomplete, why)
 		}
 	}
 
@@ -105,146 +96,18 @@ func run(ctx context.Context, runs int, seed uint64, stacks int, only, out strin
 	return false, nil
 }
 
-// job is work for one stack: a run, or a broken gateway to be noticed.
-type job struct {
-	mode   string
-	kind   chaos.Kind
-	seed   uint64
-	broken *chaos.Broken
-
-	result *chaos.Result // set if it was finished
-	caught *chaos.Caught // the same, for a broken gateway
-	broke  []error       // why it broke off, for each time that it did
-}
-
-func (j *job) name() string {
-	if j.broken != nil {
-		return "broken:" + j.broken.Name + " " + string(j.kind)
-	}
-	return j.mode + " " + string(j.kind)
-}
-
-func jobs(runs int, seed uint64) []*job {
-	var all []*job
+func jobs(runs int, seed uint64) []*chaos.Job {
+	var all []*chaos.Job
 	for _, mode := range []string{"simple", "batch"} {
 		for i := range runs {
-			all = append(all, &job{mode: mode, kind: chaos.Crash, seed: seed + uint64(i)})
+			all = append(all, &chaos.Job{Settings: stack.Settings{Mode: mode}, Kind: chaos.Crash, Seed: seed + uint64(i)})
 		}
 		for i := range max(1, runs/4) {
-			all = append(all, &job{mode: mode, kind: chaos.Clean, seed: seed + uint64(i)})
+			all = append(all, &chaos.Job{Settings: stack.Settings{Mode: mode}, Kind: chaos.Clean, Seed: seed + uint64(i)})
 		}
 	}
 	for _, b := range chaos.BrokenGateways {
-		all = append(all, &job{mode: b.Mode, kind: b.Kind, seed: seed, broken: &b})
+		all = append(all, &chaos.Job{Settings: stack.Settings{Mode: b.Mode}, Kind: b.Kind, Seed: seed, Broken: &b})
 	}
 	return all
-}
-
-// runAll shares the jobs between several stacks. Nothing here measures speed, so
-// running side by side does not spoil the numbers.
-func runAll(ctx context.Context, stacks int, all []*job) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	queue := make(chan *job, len(all))
-	for _, j := range all {
-		queue <- j
-	}
-	close(queue)
-	errs := make([]error, stacks)
-	var wg sync.WaitGroup
-	for i := range stacks {
-		wg.Go(func() {
-			if errs[i] = work(ctx, fmt.Sprint(i+1), queue); errs[i] != nil {
-				cancel() // the results would be incomplete anyway
-			}
-		})
-	}
-	wg.Wait()
-	return errors.Join(errs...)
-}
-
-// work does jobs on a stack of its own until there are none left.
-func work(ctx context.Context, name string, queue <-chan *job) (err error) {
-	st, err := stack.Start(ctx, ".", "chaos-"+name)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if st != nil {
-			err = errors.Join(err, st.Remove(context.WithoutCancel(ctx)))
-		}
-	}()
-	for j := range queue {
-		for range attempts {
-			err := j.do(ctx, st)
-			if err == nil {
-				break
-			}
-			if ctx.Err() != nil {
-				return err
-			}
-			fmt.Println("broke off:", err)
-			j.broke = append(j.broke, err)
-			// Something may still be paused or running, so begin with a new stack.
-			if err := st.Remove(ctx); err != nil {
-				return err
-			}
-			st = nil
-			if st, err = stack.Start(ctx, ".", "chaos-"+name); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (j *job) do(ctx context.Context, st *stack.Stack) error {
-	image := stack.NormalImage
-	if j.broken != nil {
-		var err error
-		if image, err = j.broken.BuildImage(ctx, "."); err != nil {
-			return err
-		}
-	}
-	// New containers for every job, which also keeps their logs short.
-	if err := st.UseGateways(ctx, stack.Settings{Image: image, Mode: j.mode}); err != nil {
-		return err
-	}
-	one := func(seed uint64) (*chaos.Result, error) {
-		r, err := chaos.Run(ctx, st, j.kind, seed)
-		if err != nil {
-			return nil, fmt.Errorf("%s, seed %d: %w", j.name(), seed, err)
-		}
-		fmt.Printf("%-23s seed %-3d served %5d  recorded %5d  error %3d of %3d  over %3d of %3d  ran out %d  leases left %d  %s\n",
-			j.name(), seed, r.Served, r.Recorded, r.BillingError, r.BillingBound, r.Over, r.OverBound, r.RanOut, r.LeftOver, verdict(r))
-		return r, nil
-	}
-	if j.broken == nil {
-		var err error
-		j.result, err = one(j.seed)
-		return err
-	}
-	caught := &chaos.Caught{Broken: *j.broken}
-	for i := 0; i < tries && !caught.Noticed(); i++ {
-		r, err := one(j.seed + uint64(i))
-		if err != nil {
-			return err
-		}
-		caught.Runs = append(caught.Runs, r)
-	}
-	j.caught = caught
-	return nil
-}
-
-func verdict(r *chaos.Result) string {
-	if !r.Failed() {
-		return "ok"
-	}
-	var s []string
-	for _, c := range chaos.Checks {
-		if n := r.Violations.Count[c]; n > 0 {
-			s = append(s, fmt.Sprintf("FAILED %s (%d): %.600s", c, n, r.Violations.First[c]))
-		}
-	}
-	return strings.Join(s, "; ")
 }
