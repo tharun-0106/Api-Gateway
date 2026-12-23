@@ -10,12 +10,13 @@ billing stay when gateways and Redis crash.
 > **Status:** the gateway works: load balancing, API keys, an admin API, monthly quotas
 > and per-minute limits shared by three gateways, usage recorded in Postgres, and
 > Prometheus metrics. Quota is checked either with one Redis script per request or from
-> batches held in memory. The crash tests and the benchmarks are not built yet.
+> batches held in memory. Crash tests measure how far quotas and billing are off when
+> things fail. The benchmarks are not built yet.
 
 ## Requirements
 
 - Go 1.26 or newer
-- Docker with Compose v2
+- Docker with Compose 2.24.4 or newer
 - GNU Make and a POSIX shell (Git Bash works on Windows)
 - A C compiler for the race detector (`go test -race` needs cgo; on Windows use
   64-bit MinGW-w64)
@@ -26,6 +27,7 @@ billing stay when gateways and Redis crash.
 make up     # create .env if missing, then start Redis, Postgres, 3 backends, 3 gateways
 make test   # all tests, with the race detector
 make lint   # go vet and golangci-lint (installed into ./bin on first use)
+make chaos RUNS=1 OUT=   # a short crash test; see below
 make down   # stop everything; Postgres data is kept in a volume
 ```
 
@@ -306,6 +308,54 @@ are skipped, except in CI, where they fail instead.
 | `DELETE /received` | Clears the record |
 | anything else | Records the request ID and returns the backend's name; `?sleep=2s` waits first |
 
+## Crash tests
+
+`make chaos RUNS=20` starts stacks of its own, sends traffic through three gateways, and
+breaks things: it kills gateways and Redis, and pauses gateways, Redis and Postgres. Then it
+compares what the backends received with what was billed, and writes
+[docs/RESULTS.md](docs/RESULTS.md). It fails if anything is further off than the design
+explains. The stack that `make up` started is not touched.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `RUNS` | `20` | Crash runs per quota mode. Clean runs, which only stop gateways properly, are a quarter of that |
+| `SEED` | `1` | First seed. A seed fixes the faults, their times and the traffic |
+| `STACKS` | `2` | Stacks that run side by side. Use 1 on a small or busy machine |
+| `OUT` | `docs/RESULTS.md` | Results file. Empty only prints |
+
+Results of `make chaos RUNS=20 SEED=1`, on one laptop, from [docs/RESULTS.md](docs/RESULTS.md):
+
+| Mode, runs | Served | Billing error | Most over a limit, one customer |
+| --- | ---: | ---: | ---: |
+| Simple, 20 with crashes | 102,783 | 1,560 (1.518%) | 32 requests |
+| Batch, 20 with crashes | 111,384 | 2,043 (1.834%) | 72 requests |
+| Simple, 5 with clean stops only | 12,967 | 0 | 0 |
+| Batch, 5 with clean stops only | 13,292 | 0 | 0 |
+
+- Every error was within the bound for its run, and all three broken gateways were noticed.
+- The percentages are high because each of these runs kills a gateway three times in about
+  40 s. What matters is the loss per crash: the last second or so of one gateway's traffic, and
+  more if Postgres is away at that moment.
+- Batch mode goes further over the limit than simple mode, as designed: a crashed gateway's
+  unused quota is given back, and Redis cannot know how much of it was used.
+- The bounds for batch mode are wide. They assume that all quota lent to a crashed gateway
+  was used, and the real excess was well below that.
+- These runs do not compare speed.
+
+To repeat one kind of run: `go run ./cmd/chaos -runs 1 -seed 7 -only "batch crash" -out ""`.
+
+How it knows:
+
+- **Billing.** Each backend keeps the ID of every request it received. That is compared with
+  the usage record for each gateway process and customer, so errors cannot cancel out. After a
+  kill, only requests since the last possible write may be missing. After a clean stop, none.
+- **Quota.** Redis's `MONITOR` shows every write, also those inside Lua scripts. The runner
+  replays them, so it can check each lease from outside the gateway.
+- **The checks themselves.** The runner also builds three gateways with a mistake in them, and
+  fails if the checks do not notice.
+- **Runs that break off.** If Docker stalls and the runner cannot finish a run, it does that
+  run once more and says so in the results. A failed check is never repeated.
+
 ## Configuration
 
 The gateway reads environment variables and checks all of them at startup. It
@@ -320,6 +370,10 @@ reports every bad value at once and exits. Error messages never include secrets.
 - In batch mode, when a gateway crashes, the customer can go over the limit by what it had
   used from its leases but not reported to Redis. Afterwards Redis learns of the part that
   had reached Postgres.
+- Those errors add up: after a gateway crash loses usage, a Redis crash makes the customer's
+  quota forget it too, so it can be used again.
+- If a gateway freezes between connecting to a backend and sending, the backend may give up on
+  the connection. The client gets `502`, but the request is billed, as it may have arrived.
 - In batch mode one gateway can refuse a customer while another still holds unused quota,
   until that gateway has used it or gone 5 s without a request for them.
 - In batch mode the per-minute limit is approximate. Rounding up allows a Free customer 12
@@ -356,6 +410,7 @@ reports every bad value at once and exits. Error messages never include secrets.
 cmd/gateway            gateway entry point
 cmd/backend            demo backend entry point
 cmd/migrate            applies database migrations, then exits
+cmd/chaos              runs the crash tests
 internal/gateway       wires the parts together; client and admin servers, shutdown
 internal/auth          API key check and its cache
 internal/admin         admin API
@@ -371,4 +426,5 @@ internal/clock         clock interface with real and fake versions, so tests nev
 internal/config        settings from environment variables
 internal/probe         self health check for distroless containers
 internal/demobackend   demo backend
+internal/chaos         crash tests: faults, load, checks, results
 ```
