@@ -122,6 +122,19 @@ func (m Measured) overAll(kind Kind, value func(load.Result) float64, pick func(
 	return out
 }
 
+// near is what was measured without added delay.
+func (m Measured) near() Measured {
+	out := Measured{}
+	for _, s := range setups {
+		for _, kind := range s.loads {
+			if k := (key{s.name, kind}); s.settings.RedisDelay == 0 && m[k] != nil {
+				out[k] = m[k]
+			}
+		}
+	}
+	return out
+}
+
 func (m Measured) cpuModel() string {
 	for _, results := range m {
 		for _, r := range results {
@@ -165,7 +178,7 @@ func (r *Report) Markdown() string {
 	p("  were billed exactly.")
 	p("- A Redis call is one script. It is counted by Redis, and includes reports and heartbeats. Without")
 	p("  added delay, a round trip from the generator to Redis took %.2f ms at most (median of 101).",
-		m.overAll(Busy, func(r load.Result) float64 { return millis(r.RoundTrip) }, larger))
+		m.near().overAll("", func(r load.Result) float64 { return millis(r.RoundTrip) }, larger))
 	for _, s := range r.Repeated {
 		p("- Measured again, because the runner could not finish it the first time: %.500s", s)
 	}
@@ -177,9 +190,23 @@ func (r *Report) Markdown() string {
 
 func (t table) write(p func(format string, args ...any), m Measured) {
 	p("\n### %s\n", t.title)
-	if t.about != "" {
-		p("%s\n", t.about)
+	about := t.about
+	if t.delayed {
+		var trips []float64
+		for _, row := range t.rows {
+			for _, c := range t.cols {
+				for _, r := range m[key{row.setup, c.kind}] {
+					trips = append(trips, millis(r.RoundTrip))
+				}
+			}
+		}
+		shown := "-"
+		if len(trips) > 0 {
+			shown = fmt.Sprintf("%.2f to %.2f", slices.Min(trips), slices.Max(trips))
+		}
+		about = fmt.Sprintf(about, shown)
 	}
+	p("%s\n", about)
 	head, line := "| Setup |", "| --- |"
 	for _, c := range t.cols {
 		head += " " + c.title + " |"

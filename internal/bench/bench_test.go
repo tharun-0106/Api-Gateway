@@ -96,6 +96,17 @@ func TestMarkdownHasEveryTable(t *testing.T) {
 	}
 }
 
+func TestRoundTripsAreKeptApart(t *testing.T) {
+	m := Measured{
+		{"simple", Fixed}:      {{RoundTrip: 300 * time.Microsecond}},
+		{"simple, far", Fixed}: {{RoundTrip: 2400 * time.Microsecond}, {RoundTrip: 2600 * time.Microsecond}},
+	}
+	text := (&Report{Measured: m}).Markdown()
+	if !strings.Contains(text, "to Redis took 0.30 ms at most") || !strings.Contains(text, "then took 2.40 to 2.60 ms") {
+		t.Errorf("wrong round trips:\n%s", text)
+	}
+}
+
 func TestCheckReceived(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

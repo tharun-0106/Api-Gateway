@@ -54,7 +54,7 @@ type setup struct {
 }
 
 // Tools are the images that the benchmark needs beside those of the stack.
-var Tools = []string{"loadgen"}
+var Tools = []string{"loadgen", "delay"}
 
 // CheckError means that a gateway did something wrong. Such a run is never repeated.
 type CheckError struct{ What string }
