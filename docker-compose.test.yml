@@ -46,3 +46,8 @@ services:
   gateway1: *gateway
   gateway2: *gateway
   gateway3: *gateway
+
+  # Beside the gateways, so that Docker's port forwarding is not measured.
+  loadgen:
+    image: api-gateway-test/loadgen
+    profiles: [bench]

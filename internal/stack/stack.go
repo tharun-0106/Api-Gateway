@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -54,9 +55,15 @@ const (
 
 // docker runs the Docker CLI in dir and returns what it printed.
 func docker(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	return dockerWith(ctx, dir, env, nil, args...)
+}
+
+// dockerWith is docker with something to read on standard input.
+func dockerWith(ctx context.Context, dir string, env []string, in io.Reader, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "docker", args...) //nolint:gosec // the arguments are the runner's own
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), env...)
+	cmd.Stdin = in
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
 	if err := cmd.Run(); err != nil {
@@ -69,9 +76,10 @@ func lastBytes(s string, n int) string {
 	return strings.TrimSpace(s[max(0, len(s)-n):])
 }
 
-// BuildImages builds the images of the services from the source in root.
-func BuildImages(ctx context.Context, root string) error {
-	for _, target := range []string{"gateway", "backend", "migrate"} {
+// BuildImages builds the images of the services from the source in root, and those of
+// any tools that the runner needs beside them.
+func BuildImages(ctx context.Context, root string, tools ...string) error {
+	for _, target := range append([]string{"gateway", "backend", "migrate"}, tools...) {
 		if _, err := docker(ctx, root, nil, "build", "--target", target, "-t", imagePrefix+target, "."); err != nil {
 			return err
 		}
@@ -181,12 +189,23 @@ func freePorts(ctx context.Context, n int) ([]string, error) {
 }
 
 func (s *Stack) compose(ctx context.Context, args ...string) error {
+	_, err := s.composeWith(ctx, nil, args...)
+	return err
+}
+
+func (s *Stack) composeWith(ctx context.Context, in io.Reader, args ...string) (string, error) {
 	all := append([]string{
-		"compose", "-p", s.project, "--env-file", ".env.example",
+		// The profile is for removing the services in it; none starts unasked.
+		"compose", "-p", s.project, "--profile", "bench", "--env-file", ".env.example",
 		"-f", "docker-compose.yml", "-f", "docker-compose.test.yml",
 	}, args...)
-	_, err := docker(ctx, s.root, append(slices.Clone(s.env), s.Settings.env()...), all...)
-	return err
+	return dockerWith(ctx, s.root, append(slices.Clone(s.env), s.Settings.env()...), in, all...)
+}
+
+// RunTool runs a one-off container of a service, gives it in on standard input, and
+// returns what it printed.
+func (s *Stack) RunTool(ctx context.Context, service string, in io.Reader) (string, error) {
+	return s.composeWith(ctx, in, "run", "--rm", "-T", "--no-deps", service)
 }
 
 // Remove deletes the stack with its data.
