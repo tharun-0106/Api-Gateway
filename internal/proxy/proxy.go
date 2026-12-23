@@ -70,10 +70,11 @@ func New(pool *balancer.Pool, opts Options, log *slog.Logger) *Proxy {
 		MaxResponseHeaderBytes: 1 << 20,
 	}
 	p.rp = &httputil.ReverseProxy{
-		Rewrite:      rewrite,
-		Transport:    &dialRetry{base: transport, pool: pool},
-		ErrorHandler: handleError,
-		ErrorLog:     slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+		Rewrite:        rewrite,
+		Transport:      &dialRetry{base: transport, pool: pool},
+		ModifyResponse: dropGatewayHeaders,
+		ErrorHandler:   handleError,
+		ErrorLog:       slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
 	return p
 }

@@ -15,6 +15,11 @@ const Header = "X-API-Key"
 
 type customerKey struct{}
 
+// WithCustomer returns a context for a request that authenticated as c.
+func WithCustomer(ctx context.Context, c store.Customer) context.Context {
+	return context.WithValue(ctx, customerKey{}, c)
+}
+
 // CustomerFrom returns the customer that the request authenticated as.
 func CustomerFrom(ctx context.Context) (store.Customer, bool) {
 	c, ok := ctx.Value(customerKey{}).(store.Customer)
@@ -51,7 +56,7 @@ func Middleware(cache *Cache) func(http.Handler) http.Handler {
 				return
 			}
 			proxy.NoteCustomer(r.Context(), cust.ID)
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), customerKey{}, cust)))
+			next.ServeHTTP(w, r.WithContext(WithCustomer(r.Context(), cust)))
 		})
 	}
 }

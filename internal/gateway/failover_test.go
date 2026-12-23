@@ -70,6 +70,7 @@ func sendWithID(ctx context.Context, url, id string) (int, error) {
 // succeed and go only to the other two, without even a first try at the dead
 // one. Health check time runs on a fake clock, so the test never sleeps for it.
 func TestBackendFailureUnderLoad(t *testing.T) {
+	t.Parallel()
 	names := []string{"b1", "b2", "b3"}
 	backends := map[string]*demobackend.Backend{}
 	servers := map[string]*httptest.Server{}
