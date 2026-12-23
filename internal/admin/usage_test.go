@@ -3,6 +3,8 @@ package admin
 import (
 	"net/http"
 	"testing"
+
+	"api-gateway/internal/store"
 )
 
 type usageJSON struct {
@@ -25,7 +27,7 @@ func TestUsage(t *testing.T) {
 		{"gw-2", "2027-01", 2},
 		{"gw-1", "2026-12", 900},
 	} {
-		if err := st.RecordUsage(t.Context(), u.source, c.ID, u.period, u.used); err != nil {
+		if err := st.RecordUsage(t.Context(), u.source, []store.UsageTotal{{CustomerID: c.ID, Period: u.period, Used: u.used}}); err != nil {
 			t.Fatal(err)
 		}
 	}
