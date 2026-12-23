@@ -155,6 +155,25 @@ func TestConcurrentRequestsOnLeases(t *testing.T) {
 	f.want("after both closed", 1000, 0, 0)
 }
 
+// A paused gateway wakes up with a lease that Redis has given to another one.
+func TestPausedGatewayDoesNotUseItsOldLease(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.restoreTo(0)
+	rec := &record{}
+	c := f.customer(plan(1000, 4))
+	paused, other := newGateway(t, "a", redistest.URL(t), 50, rec), newGateway(t, "b", redistest.URL(t), 50, rec)
+	r := paused.expect(c, Allowed)
+	paused.Release(t.Context(), r) // a lease of one, not used yet
+	paused.clk.Advance(8 * time.Second)
+	f.expire(paused.leaseID(c))
+	other.serve(c, 4)
+	paused.expect(c, QuotaExceeded)
+	if rec.used != 4 {
+		t.Fatalf("%d served, want 4", rec.used)
+	}
+}
+
 func TestLeaseIsUsedUntilItsDeadline(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
@@ -182,6 +201,59 @@ func TestLeaseIsUsedUntilItsDeadline(t *testing.T) {
 	}
 	relay.Restore()
 	g.serve(c, 1)
+}
+
+func TestLateReportIsRejectedAndCaughtUp(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.restoreTo(0)
+	g := newGateway(t, "a", redistest.URL(t), 50, &record{})
+	c := f.customer(plan(1000, 1000))
+	g.serve(c, 15)
+	g.reportLeases(t.Context())
+	g.serve(c, 5)
+	unsent := g.expect(c, Allowed)
+	id := g.leaseID(c)
+	f.expire(id)
+	f.reclaimed()
+	f.want("reclaimed", 15, 0, 0)
+
+	g.reportLeases(t.Context())
+	if g.leaseID(c) != "" {
+		t.Fatal("the gateway kept a lease that Redis had rejected")
+	}
+	f.want("after the late report", 15, 0, 0)
+	g.CatchUp(t.Context())
+	f.want("caught up from the usage record", 20, 0, 0)
+
+	// The request that was still on its way when the lease was lost.
+	g.rec.add(1)
+	g.Sent(unsent)
+	g.CatchUp(t.Context())
+	f.want("after the last request", 21, 0, 0)
+
+	g.serve(c, 1)
+	if g.leaseID(c) == id {
+		t.Fatal("the old lease was used again")
+	}
+}
+
+// The crashed gateway had written its usage to Postgres but not to Redis.
+func TestCrashedGatewaysUsageIsCaughtUp(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.restoreTo(0)
+	rec := &record{}
+	c := f.customer(plan(1000, 1000))
+	crashed, other := newGateway(t, "a", redistest.URL(t), 50, rec), newGateway(t, "b", redistest.URL(t), 50, rec)
+	crashed.serve(c, 20)
+	f.expire(crashed.leaseID(c))
+	other.serve(c, 1)
+	f.want("reclaimed on the next acquire", 0, 50, 1)
+	other.Close(t.Context())
+	f.want("without the crashed gateway's requests", 1, 0, 0)
+	other.CatchUp(t.Context())
+	f.want("caught up", 21, 0, 0)
 }
 
 // Unused quota in a live lease hides that Redis is missing requests. They must
