@@ -2,10 +2,12 @@ package chaos
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,6 +49,10 @@ func (r *Result) Failed() bool { return len(r.Violations.Count) > 0 }
 
 // run is the state of a run in progress.
 type run struct {
+	// name is different for every run, even with the same seed. Docker can hold on to
+	// connections of one run and hand them to the gateways of the next, so whatever
+	// belongs to another run has to be recognised and ignored.
+	name  string
 	stack *stack.Stack
 	began time.Time
 
@@ -63,7 +69,7 @@ func Run(ctx context.Context, s *stack.Stack, kind Kind, seed uint64) (*Result, 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	res := &Result{Mode: s.Settings.Mode, Kind: kind, Seed: seed, Faults: Schedule(kind, seed)}
-	r := &run{stack: s, began: time.Now(), seen: map[string]bool{}}
+	r := &run{name: rand.Text()[:8], stack: s, began: time.Now(), seen: map[string]bool{}}
 
 	rdb, err := quota.Open("redis://"+s.Redis+"/0", stack.CallTimeout)
 	if err != nil {
@@ -109,7 +115,7 @@ func Run(ctx context.Context, s *stack.Stack, kind Kind, seed uint64) (*Result, 
 	loadBegan := r.since()
 	loadCtx, stopLoad := context.WithCancel(ctx)
 	defer stopLoad()
-	l := &load{urls: s.Clients[:], keys: keys, shares: shares, seed: seed, since: r.since}
+	l := &load{name: r.name, urls: s.Clients[:], keys: keys, shares: shares, seed: seed, since: r.since}
 	requests := make(chan []Request, 1)
 	go func() { requests <- l.run(loadCtx) }()
 
@@ -154,7 +160,7 @@ func Run(ctx context.Context, s *stack.Stack, kind Kind, seed uint64) (*Result, 
 		}
 		maps.Copy(o.HandledBy, handled)
 	}
-	if o.Delivered, err = delivered(ctx, s); err != nil {
+	if o.Delivered, err = r.delivered(ctx); err != nil {
 		return nil, err
 	}
 	if o.Recorded, err = recorded(ctx, s, customers); err != nil {
@@ -342,14 +348,14 @@ func (r *run) apply(ctx context.Context, f Fault) error {
 	return nil
 }
 
-// leftOver waits until every lease in Redis has expired, reclaims them, and
+// leftOver waits until every lease of the customers has expired, reclaims them, and
 // returns how many are still there.
 func (r *run) leftOver(ctx context.Context, rdb *redis.Client, customers []Customer) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*leaseTime)
 	defer cancel()
-	leases, err := rdb.Keys(ctx, "lease:*").Result()
+	leases, err := leasesOf(ctx, rdb, customers)
 	if err != nil {
-		return 0, fmt.Errorf("list leases: %w", err)
+		return 0, err
 	}
 	var last int64 // when the last of them expires, on Redis's clock
 	for _, key := range leases {
@@ -376,28 +382,51 @@ func (r *run) leftOver(ctx context.Context, rdb *redis.Client, customers []Custo
 			return 0, err
 		}
 	}
-	if leases, err = rdb.Keys(ctx, "lease:*").Result(); err != nil {
-		return 0, fmt.Errorf("list leases: %w", err)
+	if leases, err = leasesOf(ctx, rdb, customers); err != nil {
+		return 0, err
 	}
 	return len(leases), nil
 }
 
-// delivered returns how often the backends received each request ID.
-func delivered(ctx context.Context, s *stack.Stack) (map[string]int, error) {
+// leasesOf lists the leases of the customers. A late request of an earlier run can
+// have made one for a customer that this run does not know.
+func leasesOf(ctx context.Context, rdb *redis.Client, customers []Customer) ([]string, error) {
+	keys, err := rdb.Keys(ctx, "lease:*").Result()
+	if err != nil {
+		return nil, fmt.Errorf("list leases: %w", err)
+	}
+	return ownLeases(keys, customers), nil
+}
+
+func ownLeases(keys []string, customers []Customer) []string {
+	return slices.DeleteFunc(keys, func(key string) bool {
+		return !slices.ContainsFunc(customers, func(c Customer) bool { return c.ID == customerOf(key) })
+	})
+}
+
+// delivered returns how often the backends received each request ID of this run.
+func (r *run) delivered(ctx context.Context) (map[string]int, error) {
 	all := map[string]int{}
-	for _, b := range s.Backends {
+	for _, b := range r.stack.Backends {
 		var got demobackend.Received
-		if err := s.Get(ctx, b+"/received", &got); err != nil {
+		if err := r.stack.Get(ctx, b+"/received", &got); err != nil {
 			return nil, err
 		}
 		if got.WithoutID > 0 {
 			return nil, fmt.Errorf("%s received %d requests without an ID", got.Backend, got.WithoutID)
 		}
-		for id, n := range got.Requests {
+		r.addOwn(all, got.Requests)
+	}
+	return all, nil
+}
+
+// addOwn adds the counts of this run's requests to all.
+func (r *run) addOwn(all, received map[string]int) {
+	for id, n := range received {
+		if strings.HasPrefix(id, r.name+"-") {
 			all[id] += n
 		}
 	}
-	return all, nil
 }
 
 // recorded returns the usage record by session and customer.
