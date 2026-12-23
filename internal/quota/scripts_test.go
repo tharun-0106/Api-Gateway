@@ -31,7 +31,10 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f := &fixture{scripts{rdb: rdb, timeout: 5 * time.Second}, t, redistest.CustomerID(), PeriodAt(now)}
 	t.Cleanup(func() {
-		rdb.Del(context.WithoutCancel(t.Context()), quotaKey(f.id, f.period), rateKey(f.id))
+		ctx := context.WithoutCancel(t.Context())
+		if keys := rdb.Keys(ctx, "*{"+f.id+"}*").Val(); len(keys) > 0 {
+			rdb.Del(ctx, keys...)
+		}
 	})
 	return f
 }
