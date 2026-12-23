@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"api-gateway/internal/clock"
 )
@@ -33,9 +34,10 @@ func noteBackend(ctx context.Context, name string, retried bool) {
 	}
 }
 
-// AccessLog writes one JSON line per request. It logs the path but not the
+// AccessLog writes one JSON line per request, and passes its status and
+// duration to observe, which may be nil. It logs the path but not the
 // query string or any header: either may hold a key or a token.
-func AccessLog(log *slog.Logger, clk clock.Clock) func(http.Handler) http.Handler {
+func AccessLog(log *slog.Logger, clk clock.Clock, observe func(status int, d time.Duration)) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := clk.Now()
@@ -52,6 +54,10 @@ func AccessLog(log *slog.Logger, clk clock.Clock) func(http.Handler) http.Handle
 					// The panic carries on after this line is written.
 					status = rec.statusOr(http.StatusBadGateway)
 				}
+				took := clk.Since(start)
+				if observe != nil {
+					observe(status, took)
+				}
 				level := slog.LevelInfo
 				if status >= http.StatusInternalServerError {
 					level = slog.LevelWarn
@@ -63,7 +69,7 @@ func AccessLog(log *slog.Logger, clk clock.Clock) func(http.Handler) http.Handle
 					slog.String("customer_id", li.customer),
 					slog.Int("status", status),
 					slog.Int64("bytes", rec.bytes),
-					slog.Float64("duration_ms", float64(clk.Since(start).Microseconds())/1000),
+					slog.Float64("duration_ms", float64(took.Microseconds())/1000),
 					slog.String("backend", li.backend),
 					slog.Bool("retried", li.retried),
 					slog.Bool("aborted", aborted),

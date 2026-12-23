@@ -15,6 +15,8 @@ import (
 	"api-gateway/internal/apikey"
 	"api-gateway/internal/auth"
 	"api-gateway/internal/clock"
+	"api-gateway/internal/quota"
+	"api-gateway/internal/quota/redistest"
 	"api-gateway/internal/store"
 	"api-gateway/internal/store/storetest"
 )
@@ -53,6 +55,7 @@ func adminCall(t *testing.T, base, method, path string, body any, out any) int {
 // key are made through the admin API; the key works, unknown and missing keys
 // get 401, and once revoked the key gets 401 as soon as the cache expires.
 func TestKeysEndToEnd(t *testing.T) {
+	t.Parallel()
 	var reached atomic.Int64
 	var sawKey atomic.Bool
 	backend := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -66,14 +69,19 @@ func TestKeysEndToEnd(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := testConfig(t, []string{backend.URL}, map[string]string{"DATABASE_URL": storetest.URL(t)})
+	cfg := testConfig(t, []string{backend.URL}, map[string]string{"DATABASE_URL": storetest.URL(t), "REDIS_URL": redistest.URL(t)})
 	st, err := store.Open(cfg.DatabaseURL, cfg.PostgresTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	rdb, err := quota.Open(cfg.RedisURL, cfg.RedisTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rdb.Close() }()
 	clk := clock.NewFake(time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC))
-	g := New(cfg, slog.New(slog.DiscardHandler), clk, st)
+	g := New(cfg, slog.New(slog.DiscardHandler), clk, st, rdb)
 	public, admin := listen(t), listen(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)

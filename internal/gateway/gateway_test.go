@@ -30,8 +30,9 @@ var testCustomer = store.Customer{
 	Plan: store.Plan{ID: "pro", PerMinute: 100, PerMonth: 100000},
 }
 
-// newTestGateway builds a gateway that needs no Postgres: keys are checked
-// against testKey only, and its store points at a port where nothing listens.
+// newTestGateway builds a gateway that needs no Postgres or Redis: keys are
+// checked against testKey only, its store points at a port where nothing
+// listens, and it has no quotas.
 func newTestGateway(t *testing.T, cfg config.Config, log *slog.Logger, clk clock.Clock) *Gateway {
 	t.Helper()
 	st, err := store.Open(cfg.DatabaseURL, time.Second)
@@ -39,7 +40,7 @@ func newTestGateway(t *testing.T, cfg config.Config, log *slog.Logger, clk clock
 		t.Fatal(err)
 	}
 	t.Cleanup(st.Close)
-	return build(cfg, log, clk, st, func(_ context.Context, h apikey.Hash) (store.Customer, error) {
+	return build(cfg, log, clk, st, nil, func(_ context.Context, h apikey.Hash) (store.Customer, error) {
 		if h == testKeyHash {
 			return testCustomer, nil
 		}
@@ -165,7 +166,12 @@ func (in *instance) stop() error {
 // stopped when the test ends and must stop cleanly.
 func running(t *testing.T, backends []string, overrides map[string]string) *instance {
 	t.Helper()
-	g := newTestGateway(t, testConfig(t, backends, overrides), slog.New(slog.DiscardHandler), clock.Real{})
+	return start(t, newTestGateway(t, testConfig(t, backends, overrides), slog.New(slog.DiscardHandler), clock.Real{}))
+}
+
+// start is running for a gateway that is already built.
+func start(t *testing.T, g *Gateway) *instance {
+	t.Helper()
 	public, admin := listen(t), listen(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	in := &instance{

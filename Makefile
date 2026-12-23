@@ -8,14 +8,16 @@ EXE := $(shell go env GOEXE)
 GOLANGCI := bin/golangci-lint-$(GOLANGCI_VERSION)$(EXE)
 .PHONY: help up down test lint bench chaos
 
-# Settings from .env, when it exists, so the tests reach the Compose Postgres.
+# Settings from .env, when it exists, so the tests reach the Compose databases.
 -include .env
 POSTGRES_USER ?= gateway
 POSTGRES_PASSWORD ?= gateway
 POSTGRES_DB ?= gateway
 POSTGRES_HOST_PORT ?= 5433
-# Set it in the environment to test against another database.
+REDIS_HOST_PORT ?= 6379
+# Set these in the environment to test against other servers.
 TEST_DATABASE_URL ?= postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@127.0.0.1:$(POSTGRES_HOST_PORT)/$(POSTGRES_DB)?sslmode=disable
+TEST_REDIS_URL ?= redis://127.0.0.1:$(REDIS_HOST_PORT)/0
 
 help: ## List targets
 	@grep -E '^[a-z ]+:.*## ' $(firstword $(MAKEFILE_LIST)) | sed -E 's/:.*## /\t/'
@@ -33,7 +35,8 @@ down: ## Stop the stack (Postgres data is kept)
 
 # Exported rather than written on the command line, so make does not print it.
 test: export TEST_DATABASE_URL := $(TEST_DATABASE_URL)
-test: ## Run all tests with the race detector (Postgres tests need `make up`)
+test: export TEST_REDIS_URL := $(TEST_REDIS_URL)
+test: ## Run all tests with the race detector (database tests need `make up`)
 	go test -race ./...
 
 lint: $(GOLANGCI) ## Vet and lint

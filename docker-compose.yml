@@ -22,7 +22,12 @@ x-gateway: &gateway
   restart: unless-stopped
   # Created by `make up` from .env.example, with a random ADMIN_TOKEN.
   env_file: [.env]
+  # A stopping gateway finishes active requests (SHUTDOWN_TIMEOUT, 30 s), then
+  # writes its last usage totals (up to 10 s). Docker's default of 10 s would
+  # kill it before that.
+  stop_grace_period: 50s
   depends_on:
+    redis: { condition: service_healthy }
     migrate: { condition: service_completed_successfully }
     backend1: { condition: service_healthy }
     backend2: { condition: service_healthy }

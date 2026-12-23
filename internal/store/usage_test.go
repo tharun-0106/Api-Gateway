@@ -32,6 +32,11 @@ func usedBy(t *testing.T, databaseURL, source, customer, period string) int64 {
 		source, customer, period)
 }
 
+// record stores a single total.
+func record(s *store.Store, t *testing.T, source, customer, period string, used int64) error {
+	return s.RecordUsage(t.Context(), source, []store.UsageTotal{{CustomerID: customer, Period: period, Used: used}})
+}
+
 func TestRecordUsageKeepsTheLargestTotal(t *testing.T) {
 	t.Parallel()
 	url := storetest.URL(t)
@@ -42,7 +47,7 @@ func TestRecordUsageKeepsTheLargestTotal(t *testing.T) {
 	}
 	// A repeat and a late, older total arrive after the newest one.
 	for _, total := range []int64{5, 12, 12, 7} {
-		if err := s.RecordUsage(t.Context(), "gw-a", c.ID, "2027-01", total); err != nil {
+		if err := record(s, t, "gw-a", c.ID, "2027-01", total); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -59,12 +64,12 @@ func TestRecordUsageRejectsBadInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, call := range map[string]func() error{
-		"bad period":     func() error { return s.RecordUsage(t.Context(), "gw", c.ID, "2027-13", 1) },
-		"negative total": func() error { return s.RecordUsage(t.Context(), "gw", c.ID, "2027-01", -1) },
+		"bad period":     func() error { return record(s, t, "gw", c.ID, "2027-13", 1) },
+		"negative total": func() error { return record(s, t, "gw", c.ID, "2027-01", -1) },
 		"unknown customer": func() error {
-			return s.RecordUsage(t.Context(), "gw", "6f1c1d2e-0000-4000-8000-000000000000", "2027-01", 1)
+			return record(s, t, "gw", "6f1c1d2e-0000-4000-8000-000000000000", "2027-01", 1)
 		},
-		"malformed ID": func() error { return s.RecordUsage(t.Context(), "gw", "nope", "2027-01", 1) },
+		"malformed ID": func() error { return record(s, t, "gw", "nope", "2027-01", 1) },
 	} {
 		if err := call(); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -83,16 +88,19 @@ func TestUsageSumsSourcesWithinAPeriod(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := func(source, customer, period string, used int64) {
-		t.Helper()
-		if err := s.RecordUsage(t.Context(), source, customer, period, used); err != nil {
+	// Many customers and months in one call, as a gateway writes them.
+	for source, totals := range map[string][]store.UsageTotal{
+		"gw-1": {
+			{CustomerID: a.ID, Period: "2027-01", Used: 10},
+			{CustomerID: a.ID, Period: "2027-02", Used: 100},  // another month
+			{CustomerID: b.ID, Period: "2027-01", Used: 1000}, // another customer
+		},
+		"gw-2": {{CustomerID: a.ID, Period: "2027-01", Used: 15}},
+	} {
+		if err := s.RecordUsage(t.Context(), source, totals); err != nil {
 			t.Fatal(err)
 		}
 	}
-	record("gw-1", a.ID, "2027-01", 10)
-	record("gw-2", a.ID, "2027-01", 15)
-	record("gw-1", a.ID, "2027-02", 100)  // another month
-	record("gw-1", b.ID, "2027-01", 1000) // another customer
 
 	used, err := s.Usage(t.Context(), a.ID, "2027-01")
 	if err != nil {
@@ -108,5 +116,26 @@ func TestUsageSumsSourcesWithinAPeriod(t *testing.T) {
 	}
 	if none != 0 {
 		t.Fatalf("usage in an empty month = %d, want 0", none)
+	}
+}
+
+// A batch with one bad total stores nothing, so the caller can keep all of its
+// totals and send them again.
+func TestRecordUsageIsAllOrNothing(t *testing.T) {
+	t.Parallel()
+	s := storetest.New(t)
+	c, err := s.CreateCustomer(t.Context(), "Acme", "pro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.RecordUsage(t.Context(), "gw", []store.UsageTotal{
+		{CustomerID: c.ID, Period: "2027-01", Used: 5},
+		{CustomerID: c.ID, Period: "2027-02", Used: -1},
+	})
+	if err == nil {
+		t.Fatal("a negative total was accepted")
+	}
+	if used, err := s.Usage(t.Context(), c.ID, "2027-01"); err != nil || used != 0 {
+		t.Fatalf("usage = %d, %v after a failed batch, want 0", used, err)
 	}
 }

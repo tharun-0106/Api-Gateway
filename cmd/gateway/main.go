@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"api-gateway/internal/config"
 	"api-gateway/internal/gateway"
 	"api-gateway/internal/probe"
+	"api-gateway/internal/quota"
 	"api-gateway/internal/store"
 )
 
@@ -57,6 +59,9 @@ func main() {
 }
 
 func run(cfg config.Config, log *slog.Logger) error {
+	if cfg.QuotaMode == config.QuotaBatch {
+		return errors.New("QUOTA_MODE=batch is not available yet; use simple")
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -70,7 +75,7 @@ func run(cfg config.Config, log *slog.Logger) error {
 		_ = public.Close()
 		return fmt.Errorf("listen on %s: %w", cfg.AdminAddr, err)
 	}
-	// Postgres need not be up yet: the pool connects on first use.
+	// Postgres and Redis need not be up yet: both connect on first use.
 	st, err := store.Open(cfg.DatabaseURL, cfg.PostgresTimeout)
 	if err != nil {
 		_ = public.Close()
@@ -78,5 +83,12 @@ func run(cfg config.Config, log *slog.Logger) error {
 		return err
 	}
 	defer st.Close()
-	return gateway.New(cfg, log, clock.Real{}, st).Serve(ctx, public, admin)
+	rdb, err := quota.Open(cfg.RedisURL, cfg.RedisTimeout)
+	if err != nil {
+		_ = public.Close()
+		_ = admin.Close()
+		return err
+	}
+	defer func() { _ = rdb.Close() }()
+	return gateway.New(cfg, log, clock.Real{}, st, rdb).Serve(ctx, public, admin)
 }
