@@ -22,6 +22,7 @@ x-gateway: &gateway
     # Empty means the default.
     BATCH_SIZE: ${STACK_BATCH_SIZE:-}
     REPORT_INTERVAL: ${STACK_REPORT_INTERVAL:-}
+    REDIS_URL: ${STACK_REDIS_URL:-redis://redis:6379/0}
   # The runner reads each gateway's session ID from its log.
   logging:
     driver: json-file
@@ -51,3 +52,12 @@ services:
   loadgen:
     image: api-gateway-test/loadgen
     profiles: [bench]
+
+  # Holds back Redis's replies, as if it were further away.
+  delay:
+    image: api-gateway-test/delay
+    profiles: [bench]
+    environment:
+      LISTEN_ADDR: ":6379"
+      TARGET: redis:6379
+      DELAY: ${STACK_REDIS_DELAY:-0s}

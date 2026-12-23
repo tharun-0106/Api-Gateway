@@ -35,6 +35,9 @@ const (
 	Postgres = "postgres"
 )
 
+// delayProxy is the service between the gateways and Redis when replies are delayed.
+const delayProxy = "delay"
+
 // GatewayName is the service name of gateway i, counted from 0.
 func GatewayName(i int) string { return fmt.Sprintf("gateway%d", i+1) }
 
@@ -94,6 +97,7 @@ type Settings struct {
 	Mode           string // quota mode
 	BatchSize      int
 	ReportInterval time.Duration
+	RedisDelay     time.Duration // added to every reply of Redis
 }
 
 func (s Settings) env() []string {
@@ -106,7 +110,12 @@ func (s Settings) env() []string {
 	if s.ReportInterval > 0 {
 		interval = s.ReportInterval.String()
 	}
-	return append(env, "STACK_BATCH_SIZE="+size, "STACK_REPORT_INTERVAL="+interval)
+	redis := Redis
+	if s.RedisDelay > 0 {
+		redis = delayProxy
+	}
+	return append(env, "STACK_BATCH_SIZE="+size, "STACK_REPORT_INTERVAL="+interval,
+		"STACK_REDIS_URL=redis://"+redis+":6379/0", "STACK_REDIS_DELAY="+s.RedisDelay.String())
 }
 
 // Stack is a Compose stack of its own. The addresses are on this machine.
@@ -217,6 +226,11 @@ func (s *Stack) Remove(ctx context.Context) error {
 // run yet.
 func (s *Stack) UseGateways(ctx context.Context, settings Settings) error {
 	s.Settings = settings
+	if settings.RedisDelay > 0 {
+		if err := s.compose(ctx, "up", "-d", "--no-build", "--no-deps", "--wait", delayProxy); err != nil {
+			return err
+		}
+	}
 	args := []string{"up", "--no-start", "--no-build", "--no-deps", "--force-recreate"}
 	for i := range Gateways {
 		args = append(args, GatewayName(i))
