@@ -41,6 +41,7 @@ type Observed struct {
 	Mode      string // quota mode
 	Customers []Customer
 	Requests  []Request
+	HandledBy map[string]string           // session that logged each request ID
 	Delivered map[string]int              // times a backend received each request ID
 	Recorded  map[string]map[string]int64 // usage by source and customer ID
 	Sessions  []Session
@@ -130,6 +131,11 @@ func (o *Observed) split() ([][]Request, error) {
 			}
 			previousEnded = s.Ended.To
 		}
+		// The gateways' logs know better. Docker may also pass on a connection whose
+		// client has gone, and then nothing else shows that the later session had it.
+		if source := o.HandledBy[r.ID]; source != "" {
+			in = slices.IndexFunc(o.Sessions, func(s Session) bool { return s.Source == source })
+		}
 		if in < 0 {
 			return nil, fmt.Errorf("request %s went to gateway%d, which never ran", r.ID, r.Gateway+1)
 		}
@@ -180,6 +186,7 @@ func (o *Observed) checkBilling(j *Judged, bySession [][]Request) [][]int64 {
 		for c, customer := range o.Customers {
 			var served, atRisk, undelivered int64
 			var sent []time.Duration // when each served request was sent
+			var odd []string         // requests that no backend received, for no known reason
 			for _, r := range bySession[i] {
 				if r.Customer != c {
 					continue
@@ -201,6 +208,12 @@ func (o *Observed) checkBilling(j *Judged, bySession [][]Request) [][]int64 {
 					// backend and using it, and the backend gave up meanwhile. As
 					// the request might have arrived, it counts.
 					undelivered++
+				case n == 0 && r.Status == 0 && o.HandledBy[r.ID] == s.Source:
+					// The client had gone. If that showed between opening the connection
+					// to the backend and using it, the request counts all the same.
+					undelivered++
+				case n == 0 && r.Status != http.StatusTooManyRequests && r.Status != http.StatusServiceUnavailable:
+					odd = append(odd, fmt.Sprintf("%s (status %d, sent at %s, done at %s)", r.ID, r.Status, r.Sent, r.Done))
 				}
 			}
 			recorded := o.Recorded[s.Source][customer.ID]
@@ -221,8 +234,8 @@ func (o *Observed) checkBilling(j *Judged, bySession [][]Request) [][]int64 {
 				if s.Killed {
 					how = "killed"
 				}
-				j.Violations.add(CheckBilling, "gateway%d (%s) served customer %d %d requests and recorded %d; %d may be missing and %d too many",
-					s.Gateway+1, how, c+1, served, recorded, atRisk, undelivered)
+				j.Violations.add(CheckBilling, "gateway%d (%s) served customer %d %d requests and recorded %d; %d may be missing and %d too many; not received by a backend: %v",
+					s.Gateway+1, how, c+1, served, recorded, atRisk, undelivered, odd)
 			}
 		}
 	}

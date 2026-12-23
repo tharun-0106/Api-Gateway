@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -144,6 +145,14 @@ func Run(ctx context.Context, s *stack.Stack, kind Kind, seed uint64) (*Result, 
 	}
 	if len(o.Redis) != restarts+1 {
 		return nil, fmt.Errorf("watched Redis %d times, but it started %d times", len(o.Redis), restarts+1)
+	}
+	o.HandledBy = map[string]string{}
+	for i := range stack.Gateways {
+		handled, err := s.Handled(ctx, i)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(o.HandledBy, handled)
 	}
 	if o.Delivered, err = delivered(ctx, s); err != nil {
 		return nil, err

@@ -40,3 +40,15 @@ func TestCallsAreTriedAgain(t *testing.T) {
 		t.Fatalf("got %v after %d calls, want an error after %d", err, calls.Load()-1, callTries)
 	}
 }
+
+func TestParseHandled(t *testing.T) {
+	got := parseHandled(`{"msg":"serving","usage_source":"S1"}
+{"msg":"request","request_id":"a","status":200}
+{"msg":"request","request_i
+{"msg":"serving","usage_source":"S2"}
+{"msg":"request","request_id":"b","status":499}
+`)
+	if len(got) != 2 || got["a"] != "S1" || got["b"] != "S2" {
+		t.Fatalf("got %v", got)
+	}
+}

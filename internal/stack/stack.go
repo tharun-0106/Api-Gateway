@@ -326,6 +326,37 @@ func (s *Stack) AwaitSession(ctx context.Context, i int, seen map[string]bool) (
 	}
 }
 
+// Handled tells which session of gateway i answered each request, by request ID, from
+// the gateway's log. A request that was cut off when the gateway died is not in it.
+func (s *Stack) Handled(ctx context.Context, i int) (map[string]string, error) {
+	out, err := docker(ctx, s.root, nil, "logs", s.container(GatewayName(i)))
+	if err != nil {
+		return nil, err
+	}
+	return parseHandled(out), nil
+}
+
+func parseHandled(log string) map[string]string {
+	handled := map[string]string{}
+	session := ""
+	for line := range strings.Lines(log) {
+		var entry struct {
+			Source  string `json:"usage_source"`
+			Request string `json:"request_id"`
+		}
+		if json.Unmarshal([]byte(line), &entry) != nil {
+			continue // cut off when the gateway was killed
+		}
+		if entry.Source != "" {
+			session = entry.Source
+		}
+		if entry.Request != "" {
+			handled[entry.Request] = session
+		}
+	}
+	return handled
+}
+
 // Connect opens a connection to the stack's Postgres.
 func (s *Stack) Connect(ctx context.Context) (*pgx.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, CallTimeout)

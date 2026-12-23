@@ -187,6 +187,43 @@ func TestRequestsDuringARestart(t *testing.T) {
 	}
 }
 
+// A request can be sent to a gateway that is dying, lose its client, and still be
+// handed to the next session. That one bills it.
+func TestAbandonedRequestsOfTheNextSession(t *testing.T) {
+	run := func(change func(o *Observed)) Judged {
+		t.Helper()
+		o := observed()
+		o.Sessions = []Session{
+			{Source: "S1", Started: -time.Second, Ended: Span{10 * time.Second, 10*time.Second + 250*ms}, Killed: true},
+			{Source: "S2", Started: 12 * time.Second, Ended: Span{20 * time.Second, 21 * time.Second}},
+		}
+		for i := 100; i < 119; i++ { // sent from 10.1 s to 11.9 s
+			o.lose(i)
+			o.Requests[i].Status = 0
+		}
+		o.HandledBy = map[string]string{o.Requests[101].ID: "S2"}
+		o.Recorded = map[string]map[string]int64{"S1": {"acme": 100}, "S2": {"acme": 80 + 1}}
+		change(&o)
+		j, err := judge(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	if j := run(func(o *Observed) { o.Delivered[o.Requests[101].ID] = 1 }); j.BillingError != 0 || len(j.Violations.Count) != 0 {
+		t.Errorf("it reached a backend: %+v", j)
+	}
+	if j := run(func(*Observed) {}); j.BillingError != 1 || len(j.Violations.Count) != 0 {
+		t.Errorf("it was billed but never arrived: %+v", j)
+	}
+	if j := run(func(o *Observed) { o.Recorded["S2"]["acme"]++ }); j.Violations.Count[CheckBilling] != 1 {
+		t.Errorf("one more than the log explains: %+v", j)
+	}
+	if j := run(func(o *Observed) { o.HandledBy = nil }); j.Violations.Count[CheckBilling] != 1 {
+		t.Errorf("not in any log: %+v", j)
+	}
+}
+
 func TestOldestLostRequest(t *testing.T) {
 	o := observed()
 	o.kill()
