@@ -34,6 +34,10 @@ const adminTimeout = 5 * time.Second
 // usage totals.
 const drainTimeout = 10 * time.Second
 
+// releaseTimeout is how long it keeps trying to give back its leases after that.
+// Any that are left expire on their own.
+const releaseTimeout = 3 * time.Second
+
 // Client-facing server limits. The write timeout must outlast the backend
 // response timeout, or slow backends would be cut off as a broken connection
 // instead of getting a clear 504.
@@ -95,13 +99,28 @@ func build(cfg config.Config, log *slog.Logger, clk clock.Clock, st *store.Store
 	g.metrics = metrics.New(pool.Snapshot, g.usage.Unwritten)
 	var limited http.Handler = p
 	if rdb != nil {
-		g.limiter = quota.NewLimiter(rdb, quota.Options{
+		opts := quota.Options{
 			Timeout: cfg.RedisTimeout,
 			Open:    cfg.QuotaOnRedisDown == config.RedisDownOpen,
 
 			OnCall:     g.metrics.RedisCall,
 			OnDecision: g.metrics.Decision,
-		}, g.recordedUsage, clk, log)
+			OnLease:    g.metrics.Lease,
+		}
+		if cfg.QuotaMode == config.QuotaBatch {
+			opts.Batch = &quota.BatchOptions{
+				Gateway:        g.usage.Source(),
+				Size:           cfg.BatchSize,
+				LeaseTime:      cfg.LeaseTime,
+				Margin:         cfg.LeaseSafetyMargin,
+				ReportInterval: cfg.ReportInterval,
+				IdleRelease:    cfg.IdleRelease,
+			}
+		}
+		g.limiter = quota.NewLimiter(rdb, opts, g.recordedUsage, clk, log)
+		if opts.Batch != nil {
+			g.metrics.WatchGateways(g.limiter.Gateways)
+		}
 		limited = quota.Middleware(g.limiter, g.usage.Add)(p)
 	}
 
@@ -176,8 +195,8 @@ func (g *Gateway) Serve(ctx context.Context, public, admin net.Listener) error {
 // routing by readiness stops sending traffic. The client server then stops
 // accepting connections and waits up to ShutdownTimeout for active requests.
 // Requests still running after that are cut off. Then no more usage can be
-// counted, and the last totals are written. The admin server goes last, so
-// /readyz can report draining the whole time.
+// counted, the last totals are written, and leases are given back. The admin
+// server goes last, so /readyz can report draining the whole time.
 func (g *Gateway) shutdown(publicSrv, adminSrv *http.Server) error {
 	g.draining.Store(true)
 	g.log.Info("draining", "timeout", g.cfg.ShutdownTimeout.String())
@@ -194,12 +213,20 @@ func (g *Gateway) shutdown(publicSrv, adminSrv *http.Server) error {
 		errs = append(errs, wrapShutdown("client", err), wrapShutdown("client", publicSrv.Close()))
 	}
 
+	recorded := true
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), drainTimeout)
 	defer cancelDrain()
 	if err := g.usage.Drain(drainCtx); err != nil {
+		recorded = false
 		errs = append(errs, fmt.Errorf("usage of %d requests is lost: %w", g.usage.Unwritten(), err))
-	} else if g.limiter != nil {
-		g.limiter.CatchUp(drainCtx) // no other gateway knows what this one let through
+	}
+	if g.limiter != nil {
+		releaseCtx, cancelRelease := context.WithTimeout(context.Background(), releaseTimeout)
+		defer cancelRelease()
+		g.limiter.Close(releaseCtx)
+		if recorded {
+			g.limiter.CatchUp(drainCtx) // no other gateway knows what this one let through
+		}
 	}
 
 	adminCtx, cancelAdmin := context.WithTimeout(context.Background(), adminTimeout)

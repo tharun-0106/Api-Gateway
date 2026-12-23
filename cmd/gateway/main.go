@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -59,9 +58,6 @@ func main() {
 }
 
 func run(cfg config.Config, log *slog.Logger) error {
-	if cfg.QuotaMode == config.QuotaBatch {
-		return errors.New("QUOTA_MODE=batch is not available yet; use simple")
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
