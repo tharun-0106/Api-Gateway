@@ -58,6 +58,10 @@ type setup struct {
 	settings stack.Settings
 	loads    []Kind
 	many     bool // manyCustomers share the traffic
+	// byAddress gives the gateways the backends' IP addresses instead of their names.
+	byAddress bool
+	change    *stack.Variant // a gateway with changed source, or nil
+	direct    bool           // send the load straight to the backends
 }
 
 // Tools are the images that the benchmark needs beside those of the stack.
@@ -84,12 +88,14 @@ type runner struct {
 	log   func(format string, args ...any)
 	stack *stack.Stack
 	made  []stack.Customer // customers, made once for each stack
+
+	images map[string]string // of changed gateways, by setup
 }
 
 // Run measures every setup. Setups take turns, so that a machine that slows down
 // slows all of them. repeated tells what broke off and was measured again.
 func Run(ctx context.Context, root string, cfg Config, log func(format string, args ...any)) (m Measured, repeated []string, err error) {
-	r := &runner{root: root, cfg: cfg, log: log}
+	r := &runner{root: root, cfg: cfg, log: log, images: map[string]string{}}
 	defer func() { err = errors.Join(err, r.remove(context.WithoutCancel(ctx))) }()
 	m = Measured{}
 	for i := range cfg.Repeats {
@@ -175,6 +181,19 @@ func (r *runner) gateways(ctx context.Context, s setup) error {
 	defer func() { _ = rdb.Close() }()
 	settings := s.settings
 	settings.Procs, settings.DropLogs = 1, true
+	if s.change != nil {
+		if r.images[s.name] == "" {
+			if r.images[s.name], err = s.change.BuildImage(ctx, r.root); err != nil {
+				return err
+			}
+		}
+		settings.Image = r.images[s.name]
+	}
+	if s.byAddress {
+		if settings.Backends, err = r.stack.BackendAddresses(ctx); err != nil {
+			return err
+		}
+	}
 	if err := r.stack.UseGateways(ctx, settings); err != nil { // stops the old ones
 		return err
 	}
@@ -221,7 +240,7 @@ func (r *runner) load(ctx context.Context, s setup, kind Kind, seed uint64) (loa
 	if err := json.Unmarshal([]byte(out), &res); err != nil {
 		return load.Result{}, fmt.Errorf("read the load's result: %w", err)
 	}
-	return res, r.check(ctx, res, before)
+	return res, r.check(ctx, s, res, before)
 }
 
 // options says what the load generator, which runs inside the stack, has to do.
@@ -238,7 +257,16 @@ func options(s setup, kind Kind, seed uint64, cfg Config, made []stack.Customer)
 	for _, c := range made[:sharing] {
 		opts.Keys = append(opts.Keys, c.Key)
 	}
+	if s.direct {
+		opts.Keys = nil
+		for i := range 3 {
+			opts.Targets = append(opts.Targets, fmt.Sprintf("http://backend%d:8081", i+1))
+		}
+	}
 	for i := range stack.Gateways {
+		if s.direct {
+			break
+		}
 		opts.Targets = append(opts.Targets, "http://"+stack.GatewayName(i)+":8080")
 		opts.Metrics = append(opts.Metrics, "http://"+stack.GatewayName(i)+":9090/metrics")
 	}
@@ -252,7 +280,7 @@ func options(s setup, kind Kind, seed uint64, cfg Config, made []stack.Customer)
 
 // check makes sure that the gateways did their job while they were measured: every
 // request was answered, reached a backend once, and was billed.
-func (r *runner) check(ctx context.Context, res load.Result, before int64) error {
+func (r *runner) check(ctx context.Context, s setup, res load.Result, before int64) error {
 	if res.Failed > 0 {
 		return &CheckError{fmt.Sprintf("%d of %d requests failed, the first with: %s", res.Failed, res.Sent, res.FirstFailure)}
 	}
@@ -268,6 +296,9 @@ func (r *runner) check(ctx context.Context, res load.Result, before int64) error
 	}
 	if err := checkReceived(received, res.Sent); err != nil {
 		return err
+	}
+	if s.direct {
+		return nil // no gateway, so no bill
 	}
 	deadline := time.Now().Add(billedWithin)
 	for {

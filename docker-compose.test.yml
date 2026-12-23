@@ -24,6 +24,7 @@ x-gateway: &gateway
     REPORT_INTERVAL: ${STACK_REPORT_INTERVAL:-}
     REDIS_URL: ${STACK_REDIS_URL:-redis://redis:6379/0}
     GOMAXPROCS: ${STACK_GATEWAY_PROCS:-}
+    BACKENDS: ${STACK_BACKENDS:-http://backend1:8081,http://backend2:8081,http://backend3:8081}
   # The crash tests read each gateway's session ID from its log.
   logging:
     driver: ${STACK_LOG_DRIVER:-json-file}

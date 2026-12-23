@@ -57,6 +57,7 @@ var (
 	allColumns = []column{busyRate, p50, p99, calls, callsBusy, gatewayCPU, redisCPU}
 )
 
+// gatewayCPUs is how many CPUs all gateways used together.
 func gatewayCPUs(r load.Result) float64 {
 	if r.Seconds == 0 {
 		return 0
@@ -92,6 +93,9 @@ func (c column) cell(m Measured, setup string) string {
 		return "-"
 	}
 	slices.Sort(values)
+	if c.title == gatewayCPU.title && values[len(values)-1] == 0 {
+		return "-" // there was no gateway
+	}
 	text := fmt.Sprintf("%.*f", c.digits, median(values))
 	if len(values) > 1 {
 		text += fmt.Sprintf(" (%.*f to %.*f)", c.digits, values[0], c.digits, values[len(values)-1])
@@ -125,10 +129,19 @@ func (m Measured) overAll(kind Kind, value func(load.Result) float64, pick func(
 
 // near is what was measured without added delay.
 func (m Measured) near() Measured {
+	return m.only(func(s setup) bool { return s.settings.RedisDelay == 0 })
+}
+
+// throughGateways is what was measured with gateways.
+func (m Measured) throughGateways() Measured {
+	return m.only(func(s setup) bool { return !s.direct })
+}
+
+func (m Measured) only(want func(setup) bool) Measured {
 	out := Measured{}
 	for _, s := range setups {
 		for _, kind := range s.loads {
-			if k := (key{s.name, kind}); s.settings.RedisDelay == 0 && m[k] != nil {
+			if k := (key{s.name, kind}); m[k] != nil && want(s) {
 				out[k] = m[k]
 			}
 		}
@@ -168,7 +181,7 @@ func (r *Report) Markdown() string {
 	p("  Docker so much CPU time that it would disturb what is measured.")
 	p("- *Busy*: %d clients that each send their next request once the last is answered. This shows the", clients)
 	p("  most that the setup can do. The gateways then used %.2f to %.2f CPUs together.",
-		m.overAll(Busy, gatewayCPUs, smaller), m.overAll(Busy, gatewayCPUs, larger))
+		m.throughGateways().overAll(Busy, gatewayCPUs, smaller), m.overAll(Busy, gatewayCPUs, larger))
 	p("- p50 and p99 are from a *fixed rate* of %.0f requests/s, at random moments that are the same for", r.Config.Rate)
 	p("  every setup. They count from when a request was due, so waiting behind a stall is included, and")
 	p("  so is the generator's own delay (99%% of the requests were sent within %.2f ms, in the worst run).",
@@ -176,7 +189,7 @@ func (r *Report) Markdown() string {
 	p("- %s of warm-up, then %s measured. Each number is the median of %d, with the lowest and highest.", r.Config.WarmUp, r.Config.Measure, r.Config.Repeats)
 	p("  The setups took turns, with new gateways and an empty Redis each time.")
 	p("- In every measurement all requests were answered with 200, reached a backend exactly once, and")
-	p("  were billed exactly.")
+	p("  were billed exactly (if there was a gateway).")
 	p("- A Redis call is one script. It is counted by Redis, and includes reports and heartbeats. Without")
 	p("  added delay, a round trip from the generator to Redis took %.2f ms at most (median of 101).",
 		m.near().overAll("", func(r load.Result) float64 { return millis(r.RoundTrip) }, larger))

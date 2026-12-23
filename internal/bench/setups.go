@@ -46,7 +46,19 @@ var setups = []setup{
 
 	{name: "simple, many", settings: stack.Settings{Mode: "simple"}, loads: onlyFixed, many: true},
 	{name: "batch, many", settings: stack.Settings{Mode: "batch"}, loads: onlyFixed, many: true},
+
+	{name: "by address", settings: stack.Settings{Mode: "simple"}, loads: both, byAddress: true},
+	{name: "keep-alives", settings: stack.Settings{Mode: "simple"}, loads: both, change: &keepAlives},
+	{name: "direct", settings: stack.Settings{Mode: "simple"}, loads: both, direct: true},
 }
+
+// keepAlives is a gateway that keeps its connections to backends open. It may deliver
+// a request twice, so this exists only to be measured.
+var keepAlives = stack.Variant{Name: "keep-alives", Edits: []stack.Edit{{
+	File: "internal/proxy/proxy.go",
+	Old:  "DisableKeepAlives:      true,",
+	New:  "MaxIdleConnsPerHost:    1024,",
+}}}
 
 // The batch settings that are compared. Each differs from the default in one thing.
 var batchLabels = []row{
@@ -105,5 +117,20 @@ var tables = []table{
 			{"batch, 1000 customers", "batch, many"},
 		},
 		cols: []column{p50, p99, calls},
+	},
+	{
+		title: "Connections to backends",
+		about: "The gateway opens a new connection for every request, because Go would otherwise send some\n" +
+			"requests a second time by itself. This is what that costs, in simple mode. The gateways reach\n" +
+			"the backends by name, so each connection also needs a DNS lookup, which Docker answers. The last\n" +
+			"row sends the load to the backends without a gateway, over connections that stay open: it shows\n" +
+			"what the load generator and the machine can do.",
+		rows: []row{
+			{"as it is", "simple"},
+			{"backends by IP address, so no DNS lookup", "by address"},
+			{"keep-alives on (unsafe, not an option)", "keep-alives"},
+			{"no gateway", "direct"},
+		},
+		cols: []column{busyRate, p50, p99, gatewayCPU},
 	},
 }

@@ -2,6 +2,7 @@ package bench
 
 import (
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -43,7 +44,7 @@ func TestTablesUseSetupsThatAreMeasured(t *testing.T) {
 }
 
 func result(completed int64, p99 time.Duration, calls int64) load.Result {
-	return load.Result{Seconds: 10, Completed: completed, P99: p99, Used: load.Counters{RedisCalls: calls}}
+	return load.Result{Seconds: 10, Completed: completed, P99: p99, Used: load.Counters{RedisCalls: calls, GatewayCPU: 1}}
 }
 
 func TestCells(t *testing.T) {
@@ -78,7 +79,11 @@ func TestMarkdownHasEveryTable(t *testing.T) {
 	m := Measured{}
 	for _, s := range setups {
 		for _, kind := range s.loads {
-			m[key{s.name, kind}] = []load.Result{result(100, time.Millisecond, 7)}
+			r := result(100, time.Millisecond, 7)
+			if s.direct {
+				r.Used = load.Counters{}
+			}
+			m[key{s.name, kind}] = []load.Result{r}
 		}
 	}
 	text := (&Report{Command: "make bench", Measured: m, Repeated: []string{"Docker stalled"}}).Markdown()
@@ -92,7 +97,7 @@ func TestMarkdownHasEveryTable(t *testing.T) {
 			}
 		}
 	}
-	if strings.Contains(text, "| - |") || !strings.Contains(text, "Docker stalled") {
+	if strings.Count(text, "| - |") != 1 || !strings.Contains(text, "Docker stalled") {
 		t.Errorf("something is missing:\n%s", text)
 	}
 }
@@ -105,6 +110,15 @@ func TestRoundTripsAreKeptApart(t *testing.T) {
 	text := (&Report{Measured: m}).Markdown()
 	if !strings.Contains(text, "to Redis took 0.30 ms at most") || !strings.Contains(text, "then took 2.40 to 2.60 ms") {
 		t.Errorf("wrong round trips:\n%s", text)
+	}
+}
+
+// The change is made when a benchmark runs, so this notices at once when the code
+// that it replaces has moved on.
+func TestKeepAliveGatewayStillBuilds(t *testing.T) {
+	dir := t.TempDir()
+	if err := keepAlives.Build(t.Context(), "../..", dir, "", filepath.Join(dir, "gateway.exe")); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -160,6 +174,10 @@ func TestOptions(t *testing.T) {
 	fixed := options(setup{settings: stack.Settings{RedisDelay: time.Second}}, Fixed, 3, cfg, made)
 	if fixed.Rate != 700 || fixed.Clients != 0 || fixed.Redis != "redis:6379" || fixed.GatewayRedis != "delay:6379" {
 		t.Errorf("fixed: %+v", fixed)
+	}
+	direct := options(setup{direct: true}, Busy, 3, cfg, made)
+	if len(direct.Keys) != 0 || len(direct.Metrics) != 0 || !slices.Equal(direct.Targets, []string{"http://backend1:8081", "http://backend2:8081", "http://backend3:8081"}) {
+		t.Errorf("direct: %+v", direct)
 	}
 	if many := options(setup{many: true}, Fixed, 3, cfg, made); len(many.Keys) != manyCustomers || many.WarmUp != manyWarmUp {
 		t.Errorf("%d customers after %s, want %d after %s", len(many.Keys), many.WarmUp, manyCustomers, manyWarmUp)

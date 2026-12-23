@@ -102,6 +102,7 @@ type Settings struct {
 	// DropLogs throws away what the gateways log. They still write it. Docker needs
 	// more CPU time to store a line per request than Redis does to count them.
 	DropLogs bool
+	Backends string // comma-separated URLs
 }
 
 // RedisHost is the service that the gateways use as Redis.
@@ -131,7 +132,7 @@ func (s Settings) env() []string {
 	}
 	return append(env, "STACK_LOG_DRIVER="+logs, "STACK_BATCH_SIZE="+size, "STACK_REPORT_INTERVAL="+interval,
 		"STACK_REDIS_URL=redis://"+s.RedisHost()+":6379/0", "STACK_REDIS_DELAY="+s.RedisDelay.String(),
-		"STACK_GATEWAY_PROCS="+procs)
+		"STACK_GATEWAY_PROCS="+procs, "STACK_BACKENDS="+s.Backends)
 }
 
 // Stack is a Compose stack of its own. The addresses are on this machine.
@@ -255,6 +256,21 @@ func (s *Stack) UseGateways(ctx context.Context, settings Settings) error {
 }
 
 func (s *Stack) container(service string) string { return s.project + "-" + service + "-1" }
+
+// BackendAddresses returns the backends' URLs inside the stack, with IP addresses
+// instead of names.
+func (s *Stack) BackendAddresses(ctx context.Context) (string, error) {
+	var urls []string
+	for i := range s.Backends {
+		ip, err := docker(ctx, s.root, nil, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+			s.container(fmt.Sprintf("backend%d", i+1)))
+		if err != nil {
+			return "", err
+		}
+		urls = append(urls, "http://"+strings.TrimSpace(ip)+":8081")
+	}
+	return strings.Join(urls, ","), nil
+}
 
 // Control runs a docker command such as kill or start on services.
 func (s *Stack) Control(ctx context.Context, command string, services ...string) error {
