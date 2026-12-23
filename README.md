@@ -7,10 +7,10 @@ for billing.
 The point is not another reverse proxy. It is to measure how accurate quotas and
 billing stay when gateways and Redis crash.
 
-> **Status:** the proxy layer and API keys work: least-connections load balancing,
-> health checks, clear errors, request IDs, JSON logs, clean shutdown, customers on
-> plans, hashed API keys and an admin API, with three gateways in the local stack.
-> Quotas, usage metering and the crash tests are not built yet.
+> **Status:** the gateway works with one Redis script per request: load balancing, API
+> keys, an admin API, monthly quotas and per-minute limits shared by three gateways,
+> usage recorded in Postgres, and Prometheus metrics. Serving from quota batches held in
+> memory, the crash tests and the benchmarks are not built yet.
 
 ## Requirements
 
@@ -47,18 +47,22 @@ curl -i -H 'X-API-Key: gwk_...' -H 'X-Request-ID: hello' http://127.0.0.1:8090/
                                      # -> backendN, X-Request-ID: hello
 curl -i http://127.0.0.1:8090/       # -> 401 without a key
 curl http://127.0.0.1:9091/readyz    # -> {"ready":true,"healthy_backends":3,...}
+curl -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:9091/admin/customers/<customer id>/usage   # -> {"used":1,"limit":100000,...}
 ```
 
 ## How a request flows
 
 ```mermaid
 flowchart LR
-    client[Client] --> id[Request ID] --> log[Access log] --> key[API key] --> limit[Body limit] --> pick[Pick backend] --> fwd[Forward]
+    client[Client] --> id[Request ID] --> log[Access log] --> key[API key] --> limit[Body limit] --> quota[Quota] --> pick[Pick backend] --> fwd[Forward]
     fwd --> b1[backend1]
     fwd --> b2[backend2]
     fwd --> b3[backend3]
     hc[Health checks every 2 s] -.-> pick
     pg[(Postgres)] -.->|cached 5 s| key
+    quota <-->|one script| redis[(Redis)]
+    quota -.->|usage totals every 1 s| pg
 ```
 
 1. **Request ID.** A client's `X-Request-ID` is kept if it is 1 to 128 characters of
@@ -69,10 +73,12 @@ flowchart LR
    further, so backends and logs never see the key.
 3. **Body limit.** A declared `Content-Length` over 10 MiB gets `413` before anything
    is forwarded. A body without a length is cut off when it passes the limit.
-4. **Pick a backend.** The healthy backend with the fewest requests in flight, with
+4. **Quota.** One Redis script takes a request from the customer's minute and month, or
+   refuses with `429` (see below).
+5. **Pick a backend.** The healthy backend with the fewest requests in flight, with
    ties broken by rotation. Choosing and counting happen under one lock, so two
    requests arriving together cannot both take the same idle backend.
-5. **Forward** with `httputil.ReverseProxy`.
+6. **Forward** with `httputil.ReverseProxy`.
 
 ### Errors
 
@@ -80,6 +86,9 @@ flowchart LR
 | --- | --- |
 | Missing, malformed, unknown or revoked API key | `401` |
 | Key not cached and Postgres unreachable | `503` |
+| Per-minute limit reached | `429`, `Retry-After` until the next request fits |
+| Monthly quota used up | `429`, `Retry-After` until the month ends |
+| Quota cannot be checked | `503`, or allowed with `QUOTA_ON_REDIS_DOWN=open` |
 | No healthy backend | `503` |
 | Connection to the backend could not be opened | tried once on another backend, then `502` |
 | No response headers within 30 s | `504` |
@@ -150,8 +159,62 @@ customer or key, `422` for an unknown plan, `503` when Postgres is unreachable.
 | `pro` | 100 | 100,000 |
 | `enterprise` | 1,000 | 5,000,000 |
 
-A plan change applies at once; usage so far in the month is kept. The limits are
-stored now, and enforcing them is the next step.
+A plan change applies at once; usage so far in the month is kept. A month is a UTC
+calendar month.
+
+### Quotas
+
+Every request runs one Lua script in Redis that checks both limits and takes from both,
+or from neither. Redis runs scripts one at a time, so two gateways can never both take a
+customer's last request. `TestLastRequestsAreSharedExactly` sends 1,000 requests at once
+through three gateways for a customer with 100 left, starting with an empty Redis. It
+checks that exactly 100 are served, that the backends received those 100 once each, and
+that the usage record ends exactly at the limit.
+
+Responses carry `X-Quota-Limit` and `X-Quota-Remaining` for the month.
+
+- **The month comes from Redis's clock,** not the gateways'. A gateway passes the month
+  it believes in, and the script refuses and corrects it if that is wrong.
+- **The per-minute limit is a token bucket** that holds one minute of requests.
+- **Scripts are never sent twice.** The Redis client's own retries are off, because a
+  script whose reply was lost may have run.
+
+### What counts as used
+
+A request counts if a backend may have received it, whatever the response. It is counted
+when the connection to the backend is open, just before it is sent. If no connection was
+ever opened (no healthy backend, connection refused, client already gone), its quota is
+given back. `TestWhatCounts` covers each case.
+
+### Usage record
+
+Postgres is the billing record; Redis only enforces limits. Each gateway keeps a total
+per customer and month, and writes changed totals every second. They are **cumulative
+totals, not increments**, stored under an ID that is new at every start, and the database
+keeps the larger value. A write that is repeated or arrives late therefore changes
+nothing. A customer's usage is the sum over all gateways. If Postgres is down, totals
+wait in memory.
+
+### When Redis fails
+
+Redis has no persistence, so after a restart it is empty. The first request of each
+customer then rebuilds the quota from the usage record. Totals not yet written by other
+gateways are missing from it, so a customer can go over the limit by at most what those
+gateways served since their last write.
+
+While Redis is unreachable, `QUOTA_ON_REDIS_DOWN` decides:
+
+- `closed` (default): `503`. Never gives quota away.
+- `open`: requests are allowed and still counted for billing. The monthly limit is not
+  enforced, and each gateway applies the per-minute limit on its own. Once Redis is back,
+  the gateways add this usage to it, also when Redis had kept its old data.
+
+### Metrics
+
+`GET /metrics` on the admin port, in Prometheus format and without a token: requests by
+status, latency, Redis calls by script, quota decisions, backend health, usage writes, and
+`gateway_usage_unwritten_requests`, the number of requests a crash would lose right now.
+Customers are never a label.
 
 ### Health checks
 
@@ -169,14 +232,16 @@ clock, so the test does not sleep.
 
 On `SIGTERM` a gateway turns `/readyz` to `503` (`"draining": true`), stops accepting
 connections, and gives active requests up to 30 s (`SHUTDOWN_TIMEOUT`) to finish.
-Requests still running after that are cut off and logged.
+Requests still running after that are cut off and logged. Then the last usage totals are
+written, with retries for up to 10 s, so a clean stop loses no usage. Compose gives
+gateways 50 s to stop, because Docker's default of 10 s would kill them before that.
 
 ## Local stack
 
 | Service | Host address | Notes |
 | --- | --- | --- |
 | gateway1..3 | `127.0.0.1:8090`..`8092` | Client traffic |
-| gateway1..3 admin | `127.0.0.1:9091`..`9093` | `/healthz`, `/readyz` |
+| gateway1..3 admin | `127.0.0.1:9091`..`9093` | Admin API, `/metrics`, `/healthz`, `/readyz` |
 | backend1..3 | `127.0.0.1:8081`..`8083` | Demo servers that record every request ID they receive |
 | Redis 7 | `127.0.0.1:6379` | No persistence: after a restart it starts empty |
 | Postgres 16 | `127.0.0.1:5433` | Port 5433 avoids clashing with a local Postgres |
@@ -188,9 +253,10 @@ Requests still running after that are cut off and logged.
 Migrations are SQL files run by goose under a Postgres advisory lock, in a one-shot
 `migrate` container, so the gateways never need permission to change the schema.
 
-`make test` runs the Postgres tests against the Compose database, each in its own
-schema, so run `make up` first. Set `TEST_DATABASE_URL` to use another database.
-Without it the Postgres tests are skipped, except in CI, where they fail instead.
+`make test` runs the Postgres and Redis tests against the Compose servers, so run
+`make up` first. Each test has its own Postgres schema and its own customer in Redis. Set
+`TEST_DATABASE_URL` and `TEST_REDIS_URL` to use other servers. Without them those tests
+are skipped, except in CI, where they fail instead.
 
 ### Demo backend
 
@@ -209,6 +275,16 @@ reports every bad value at once and exits. Error messages never include secrets.
 
 ## Known limits so far
 
+- If a gateway crashes, the usage it counted since its last write to Postgres is lost.
+- A request reserved in Redis but not sent when its gateway crashes stays counted in
+  Redis until the month ends or Redis restarts. Billing is not affected.
+- The token bucket can allow up to twice the per-minute limit in the first 60 s after a
+  pause: a full bucket plus its refill.
+- With `open` and Redis down, three gateways may together allow three times the
+  per-minute limit.
+- When Redis does not answer at all, each request waits up to 500 ms (`REDIS_TIMEOUT`)
+  before it is refused or allowed.
+- One Redis and one Postgres, with no failover.
 - One connection per backend request, because keep-alives are off (see above).
 - A request on a connection the backend had already accepted when it died gets `502`:
   it may have arrived, so it is not retried.
@@ -230,6 +306,9 @@ internal/gateway       wires the parts together; client and admin servers, shutd
 internal/auth          API key check and its cache
 internal/admin         admin API
 internal/apikey        key generation and hashing
+internal/quota         limits: Redis scripts, rebuilding, behaviour when Redis is down
+internal/usage         cumulative usage totals, written to Postgres
+internal/metrics       Prometheus metrics
 internal/store         Postgres queries and SQL migrations
 internal/proxy         reverse proxy, error mapping, retry, request IDs, access log, body limit
 internal/balancer      least-connections backend pool
