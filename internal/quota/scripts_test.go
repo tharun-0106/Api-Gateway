@@ -29,7 +29,7 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{scripts{rdb, 5 * time.Second}, t, redistest.CustomerID(), PeriodAt(now)}
+	f := &fixture{scripts{rdb: rdb, timeout: 5 * time.Second}, t, redistest.CustomerID(), PeriodAt(now)}
 	t.Cleanup(func() {
 		rdb.Del(context.WithoutCancel(t.Context()), quotaKey(f.id, f.period), rateKey(f.id))
 	})

@@ -3,10 +3,12 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -236,5 +238,44 @@ func TestOpenThroughARedisOutage(t *testing.T) {
 	c.stopAll()
 	if got, n := c.received(), c.recorded(); got != 6 || n != 6 {
 		t.Fatalf("%d received, %d recorded; want 6 and 6", got, n)
+	}
+}
+
+func TestMetricsShowQuotaDecisions(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 1, 1000, 100, 98, nil)
+	for i := range 3 {
+		if _, _, err := c.send(0, fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, c.gateways[0].admin+"/metrics", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("/metrics = %d, %v", resp.StatusCode, err)
+	}
+	for _, want := range []string{
+		`gateway_requests_total{status="200"} 2`,
+		`gateway_requests_total{status="429"} 1`,
+		`gateway_quota_decisions_total{decision="allowed"} 2`,
+		`gateway_quota_decisions_total{decision="quota_exceeded"} 1`,
+		// Four calls for three requests: the first found the quota missing.
+		`gateway_redis_calls_total{result="ok",script="reserve"} 4`,
+		`gateway_redis_calls_total{result="ok",script="restore"} 1`,
+	} {
+		if !strings.Contains(string(body), want+"\n") {
+			t.Errorf("missing: %s", want)
+		}
+	}
+	if strings.Contains(string(body), c.customer.ID) {
+		t.Error("the metrics name a customer")
 	}
 }

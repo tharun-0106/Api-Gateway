@@ -20,6 +20,7 @@ import (
 	"api-gateway/internal/clock"
 	"api-gateway/internal/config"
 	"api-gateway/internal/health"
+	"api-gateway/internal/metrics"
 	"api-gateway/internal/proxy"
 	"api-gateway/internal/quota"
 	"api-gateway/internal/store"
@@ -55,6 +56,7 @@ type Gateway struct {
 	keys    *auth.Cache
 	limiter *quota.Limiter // nil only in tests that do without quotas
 	usage   *usage.Recorder
+	metrics *metrics.Metrics
 	handler http.Handler
 
 	draining atomic.Bool // set once shutdown starts; /readyz then fails
@@ -85,12 +87,20 @@ func build(cfg config.Config, log *slog.Logger, clk clock.Clock, st *store.Store
 	keys := auth.NewCache(lookup, clk, cfg.AuthCacheTTL, cfg.AuthCacheSize, log)
 
 	g := &Gateway{cfg: cfg, log: log, clk: clk, store: st, pool: pool, checker: checker, keys: keys}
-	g.usage = usage.New(st.RecordUsage, clk, log)
+	g.usage = usage.New(func(ctx context.Context, source string, totals []store.UsageTotal) error {
+		err := st.RecordUsage(ctx, source, totals)
+		g.metrics.UsageWrite(err)
+		return err
+	}, clk, log)
+	g.metrics = metrics.New(pool.Snapshot, g.usage.Unwritten)
 	var limited http.Handler = p
 	if rdb != nil {
 		g.limiter = quota.NewLimiter(rdb, quota.Options{
 			Timeout: cfg.RedisTimeout,
 			Open:    cfg.QuotaOnRedisDown == config.RedisDownOpen,
+
+			OnCall:     g.metrics.RedisCall,
+			OnDecision: g.metrics.Decision,
 		}, g.recordedUsage, clk, log)
 		limited = quota.Middleware(g.limiter, g.usage.Add)(p)
 	}
@@ -99,7 +109,7 @@ func build(cfg config.Config, log *slog.Logger, clk clock.Clock, st *store.Store
 	// next, so refused requests are logged too. Then the key check, so a
 	// client without a valid key learns nothing more, not even the body limit.
 	// Quota last, so a request refused for another reason does not use any.
-	g.handler = proxy.RequestID(proxy.AccessLog(log, clk)(auth.Middleware(keys)(proxy.BodyLimit(cfg.MaxBodyBytes)(limited))))
+	g.handler = proxy.RequestID(proxy.AccessLog(log, clk, g.metrics.Request)(auth.Middleware(keys)(proxy.BodyLimit(cfg.MaxBodyBytes)(limited))))
 	return g
 }
 

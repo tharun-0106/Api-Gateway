@@ -27,6 +27,10 @@ type Options struct {
 	// them. They are still counted for billing, and limited per minute within
 	// this gateway.
 	Open bool
+
+	// For metrics; either may be nil.
+	OnCall     func(script string, err error)
+	OnDecision func(decision string)
 }
 
 // Unknown is Reservation.Remaining when quota could not be checked.
@@ -67,6 +71,7 @@ func (r Reservation) Period() string { return r.period.Name }
 type Limiter struct {
 	scripts scripts
 	open    bool
+	decided func(decision string)
 	total   Total
 	clk     clock.Clock
 	log     *slog.Logger
@@ -93,8 +98,9 @@ type rebuild struct {
 // NewLimiter returns a limiter over rdb, which rebuilds missing quota from total.
 func NewLimiter(rdb *redis.Client, opts Options, total Total, clk clock.Clock, log *slog.Logger) *Limiter {
 	l := &Limiter{
-		scripts:  scripts{rdb: rdb, timeout: opts.Timeout},
+		scripts:  scripts{rdb: rdb, timeout: opts.Timeout, onCall: opts.OnCall},
 		open:     opts.Open,
+		decided:  opts.OnDecision,
 		total:    total,
 		clk:      clk,
 		log:      log,
@@ -112,8 +118,19 @@ func NewLimiter(rdb *redis.Client, opts Options, total Total, clk clock.Clock, l
 // With Options.Open there is no ErrUnavailable: the request is allowed.
 func (l *Limiter) Reserve(ctx context.Context, c store.Customer) (Reservation, error) {
 	r, err := l.reserve(ctx, c)
-	if l.open && errors.Is(err, ErrUnavailable) {
-		return l.unchecked(c), nil
+	unavailable := errors.Is(err, ErrUnavailable)
+	if l.open && unavailable {
+		r, err = l.unchecked(c), nil
+	}
+	if l.decided != nil {
+		switch {
+		case err == nil && r.Decision == Allowed && r.Remaining == Unknown:
+			l.decided("unchecked")
+		case err == nil:
+			l.decided(string(r.Decision))
+		case unavailable:
+			l.decided("unavailable")
+		}
 	}
 	return r, err
 }

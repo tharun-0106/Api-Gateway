@@ -65,6 +65,13 @@ type reserveReply struct {
 type scripts struct {
 	rdb     *redis.Client
 	timeout time.Duration
+	onCall  func(script string, err error) // may be nil
+}
+
+func (s scripts) observe(script string, err error) {
+	if s.onCall != nil {
+		s.onCall(script, err)
+	}
 }
 
 // The braces are a Redis hash tag: they keep one customer's keys together.
@@ -77,6 +84,7 @@ func (s scripts) reserve(ctx context.Context, customerID string, p Period, plan 
 	v, err := reserveScript.Run(ctx, s.rdb,
 		[]string{quotaKey(customerID, p), rateKey(customerID)},
 		p.start, p.end, plan.PerMonth, plan.PerMinute).Slice()
+	s.observe("reserve", err)
 	if err != nil {
 		return reserveReply{}, fmt.Errorf("reserve quota: %w", err)
 	}
@@ -99,6 +107,7 @@ func (s scripts) restore(ctx context.Context, customerID string, p Period, used 
 	defer cancel()
 	err := restoreScript.Run(ctx, s.rdb, []string{quotaKey(customerID, p)},
 		used, rand.Text(), p.end+int64(keepAfterPeriod/time.Second)).Err()
+	s.observe("restore", err)
 	if err != nil {
 		return fmt.Errorf("restore quota: %w", err)
 	}
@@ -109,7 +118,9 @@ func (s scripts) restore(ctx context.Context, customerID string, p Period, used 
 func (s scripts) release(ctx context.Context, customerID string, p Period, gen string) error {
 	ctx, cancel := s.callContext(ctx)
 	defer cancel()
-	if err := releaseScript.Run(ctx, s.rdb, []string{quotaKey(customerID, p)}, gen).Err(); err != nil {
+	err := releaseScript.Run(ctx, s.rdb, []string{quotaKey(customerID, p)}, gen).Err()
+	s.observe("release", err)
+	if err != nil {
 		return fmt.Errorf("release quota: %w", err)
 	}
 	return nil

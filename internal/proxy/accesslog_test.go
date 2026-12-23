@@ -39,7 +39,10 @@ func capture(t *testing.T) (*slog.Logger, func() []map[string]any) {
 func TestAccessLogLine(t *testing.T) {
 	log, lines := capture(t)
 	clk := clock.NewFake(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
-	h := RequestID(AccessLog(log, clk)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var status int
+	var took time.Duration
+	observe := func(s int, d time.Duration) { status, took = s, d }
+	h := RequestID(AccessLog(log, clk, observe)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clk.Advance(1500 * time.Microsecond)
 		NoteCustomer(r.Context(), "cust-1")
 		noteBackend(r.Context(), "backend2:8081", true)
@@ -52,6 +55,9 @@ func TestAccessLogLine(t *testing.T) {
 	req.Header.Set(RequestIDHeader, "log-id")
 	h.ServeHTTP(httptest.NewRecorder(), req)
 
+	if status != http.StatusTeapot || took != 1500*time.Microsecond {
+		t.Errorf("observed %d after %v, want 418 after 1.5 ms", status, took)
+	}
 	got := lines()
 	if len(got) != 1 {
 		t.Fatalf("got %d log lines, want 1", len(got))
@@ -73,7 +79,7 @@ func TestAccessLogNeverContainsSecrets(t *testing.T) {
 	log, lines := capture(t)
 	b := httptest.NewServer(demobackend.New("b").Handler())
 	defer b.Close()
-	h := AccessLog(log, clock.Real{})(New(newPool(t, b.URL), testOpts, discard()))
+	h := AccessLog(log, clock.Real{}, nil)(New(newPool(t, b.URL), testOpts, discard()))
 	gw := httptest.NewServer(h)
 	defer gw.Close()
 
@@ -97,7 +103,7 @@ func TestAccessLogNeverContainsSecrets(t *testing.T) {
 
 func TestAccessLogDefaultsTo200(t *testing.T) {
 	log, lines := capture(t)
-	h := AccessLog(log, clock.Real{})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	h := AccessLog(log, clock.Real{}, nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
 	if s := lines()[0]["status"]; s != 200.0 {
 		t.Fatalf("status = %v, want 200", s)
@@ -106,7 +112,7 @@ func TestAccessLogDefaultsTo200(t *testing.T) {
 
 func TestAccessLogRecordsAbortAndRepanics(t *testing.T) {
 	log, lines := capture(t)
-	h := AccessLog(log, clock.Real{})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	h := AccessLog(log, clock.Real{}, nil)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK) // the backend's headers were already sent
 		panic(http.ErrAbortHandler)  //nolint:forbidigo // imitates ReverseProxy aborting a broken response
 	}))
@@ -126,7 +132,7 @@ func TestAccessLogRecordsAbortAndRepanics(t *testing.T) {
 }
 
 func TestAccessLogKeepsFlush(t *testing.T) {
-	h := AccessLog(slog.New(slog.DiscardHandler), clock.Real{})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	h := AccessLog(slog.New(slog.DiscardHandler), clock.Real{}, nil)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if err := http.NewResponseController(w).Flush(); err != nil {
 			t.Errorf("Flush through the recorder: %v", err)
 		}
