@@ -7,10 +7,10 @@ for billing.
 The point is not another reverse proxy. It is to measure how accurate quotas and
 billing stay when gateways and Redis crash.
 
-> **Status:** the gateway works with one Redis script per request: load balancing, API
-> keys, an admin API, monthly quotas and per-minute limits shared by three gateways,
-> usage recorded in Postgres, and Prometheus metrics. Serving from quota batches held in
-> memory, the crash tests and the benchmarks are not built yet.
+> **Status:** the gateway works: load balancing, API keys, an admin API, monthly quotas
+> and per-minute limits shared by three gateways, usage recorded in Postgres, and
+> Prometheus metrics. Quota is checked either with one Redis script per request or from
+> batches held in memory. The crash tests and the benchmarks are not built yet.
 
 ## Requirements
 
@@ -61,7 +61,7 @@ flowchart LR
     fwd --> b3[backend3]
     hc[Health checks every 2 s] -.-> pick
     pg[(Postgres)] -.->|cached 5 s| key
-    quota <-->|one script| redis[(Redis)]
+    quota <-->|one script per request or batch| redis[(Redis)]
     quota -.->|usage totals every 1 s| pg
 ```
 
@@ -73,8 +73,8 @@ flowchart LR
    further, so backends and logs never see the key.
 3. **Body limit.** A declared `Content-Length` over 10 MiB gets `413` before anything
    is forwarded. A body without a length is cut off when it passes the limit.
-4. **Quota.** One Redis script takes a request from the customer's minute and month, or
-   refuses with `429` (see below).
+4. **Quota.** The request is taken from the customer's minute and month, or
+   refused with `429` (see below).
 5. **Pick a backend.** The healthy backend with the fewest requests in flight, with
    ties broken by rotation. Choosing and counting happen under one lock, so two
    requests arriving together cannot both take the same idle backend.
@@ -162,9 +162,9 @@ customer or key, `422` for an unknown plan, `503` when Postgres is unreachable.
 A plan change applies at once; usage so far in the month is kept. A month is a UTC
 calendar month.
 
-### Quotas
+### Quotas: simple mode
 
-Every request runs one Lua script in Redis that checks both limits and takes from both,
+`QUOTA_MODE=simple`, the default. Every request runs one Lua script in Redis that checks both limits and takes from both,
 or from neither. Redis runs scripts one at a time, so two gateways can never both take a
 customer's last request. `TestLastRequestsAreSharedExactly` sends 1,000 requests at once
 through three gateways for a customer with 100 left, starting with an empty Redis. It
@@ -178,6 +178,42 @@ Responses carry `X-Quota-Limit` and `X-Quota-Remaining` for the month.
 - **The per-minute limit is a token bucket** that holds one minute of requests.
 - **Scripts are never sent twice.** The Redis client's own retries are off, because a
   script whose reply was lost may have run.
+
+### Quotas: batch mode
+
+`QUOTA_MODE=batch`. A gateway borrows a **lease** of up to 50 requests (`BATCH_SIZE`) and
+serves them from memory. Redis keeps two counts per customer and month: `used`, which
+gateways have reported, and `leased`, which they hold and have not reported.
+
+1. **Acquire.** When a lease is spent, one script checks that `used + leased` is below the
+   limit and grants `max(1, min(50, a quarter of what is left))`. Batches shrink near the
+   limit, so one gateway does not hold all of the rest.
+2. **Report.** Every second a gateway sends each lease's total so far, which moves that
+   part from `leased` to `used` and renews the lease for 10 s (`LEASE_TIME`). Totals are
+   cumulative, so a repeated or late report changes nothing.
+3. **Release.** A lease that is spent, unused for 5 s (`IDLE_RELEASE`) or from a past month
+   is given back, as is everything on a clean stop. This waits for requests that hold part
+   of the lease but have not been sent yet.
+4. **Reclaim.** If a gateway crashes, its leases expire. The next acquire for that customer
+   gives back what was not reported and deletes the lease in the same script, so that
+   happens once.
+
+**A slow gateway is not a dead one.** A paused gateway could wake up and spend a lease that
+Redis has already given to someone else. So it stops using a lease 8 s after it *sent* the
+last successful report, 2 s before Redis can expire it (`LEASE_SAFETY_MARGIN`), and checks
+this on every request. `TestPausedGatewayDoesNotUseItsOldLease` covers it.
+
+**Lost reports.** Requests that were sent but never reported are still in Postgres. After a
+rejected report or a reclaim, the gateway raises `used` until `used + leased` is at least
+the recorded total. Requests inside a live lease are already part of `leased`, so none is
+counted twice. Unused quota in a live lease can hide missing requests, so the gateway
+compares again every 10 s until the customer has no leases left.
+
+**The per-minute limit** is applied by each gateway alone, as its share of the plan's limit:
+`ceil(limit / live gateways)`. Gateways count each other through a heartbeat in Redis.
+
+`X-Quota-Remaining` is approximate in this mode. If the quota is used up but part of it is
+still leased, `Retry-After` is the lease time, because some of it may come back.
 
 ### What counts as used
 
@@ -202,7 +238,8 @@ customer then rebuilds the quota from the usage record. Totals not yet written b
 gateways are missing from it, so a customer can go over the limit by at most what those
 gateways served since their last write.
 
-While Redis is unreachable, `QUOTA_ON_REDIS_DOWN` decides:
+While Redis is unreachable, `QUOTA_ON_REDIS_DOWN` decides. In batch mode that starts once a
+customer's lease is spent or past its deadline.
 
 - `closed` (default): `503`. Never gives quota away.
 - `open`: requests are allowed and still counted for billing. The monthly limit is not
@@ -212,7 +249,8 @@ While Redis is unreachable, `QUOTA_ON_REDIS_DOWN` decides:
 ### Metrics
 
 `GET /metrics` on the admin port, in Prometheus format and without a token: requests by
-status, latency, Redis calls by script, quota decisions, backend health, usage writes, and
+status, latency, Redis calls by script, quota decisions, leases granted, reclaimed and
+rejected, live gateways, backend health, usage writes, and
 `gateway_usage_unwritten_requests`, the number of requests a crash would lose right now.
 Customers are never a label.
 
@@ -233,7 +271,8 @@ clock, so the test does not sleep.
 On `SIGTERM` a gateway turns `/readyz` to `503` (`"draining": true`), stops accepting
 connections, and gives active requests up to 30 s (`SHUTDOWN_TIMEOUT`) to finish.
 Requests still running after that are cut off and logged. Then the last usage totals are
-written, with retries for up to 10 s, so a clean stop loses no usage. Compose gives
+written, with retries for up to 10 s, so a clean stop loses no usage. In batch mode the
+leases are then given back. Compose gives
 gateways 50 s to stop, because Docker's default of 10 s would kill them before that.
 
 ## Local stack
@@ -276,8 +315,23 @@ reports every bad value at once and exits. Error messages never include secrets.
 ## Known limits so far
 
 - If a gateway crashes, the usage it counted since its last write to Postgres is lost.
-- A request reserved in Redis but not sent when its gateway crashes stays counted in
-  Redis until the month ends or Redis restarts. Billing is not affected.
+- In simple mode, a request reserved in Redis but not sent when its gateway crashes stays
+  counted in Redis until the month ends or Redis restarts. Billing is not affected.
+- In batch mode, when a gateway crashes, the customer can go over the limit by what it had
+  used from its leases but not reported to Redis. Afterwards Redis learns of the part that
+  had reached Postgres.
+- In batch mode one gateway can refuse a customer while another still holds unused quota,
+  until that gateway has used it or gone 5 s without a request for them.
+- In batch mode the per-minute limit is approximate. Rounding up allows a Free customer 12
+  a minute on three gateways instead of 10, and a customer whose traffic mostly reaches
+  one gateway is limited too early.
+- In batch mode a request can be sent after its lease has expired, if the gateway pauses
+  between the check and sending, or if connecting to a backend is slow while the lease
+  could not be renewed. It is still billed.
+- In batch mode, requests that Redis missed can stay hidden behind the unused part of live
+  leases until those shrink or end. Billing is not affected.
+- Batch mode relies on Redis's clock not running ahead by more than the 2 s margin within
+  one lease time. If it did, Redis could give a lease away while it is still in use.
 - The token bucket can allow up to twice the per-minute limit in the first 60 s after a
   pause: a full bucket plus its refill.
 - With `open` and Redis down, three gateways may together allow three times the
@@ -306,7 +360,7 @@ internal/gateway       wires the parts together; client and admin servers, shutd
 internal/auth          API key check and its cache
 internal/admin         admin API
 internal/apikey        key generation and hashing
-internal/quota         limits: Redis scripts, rebuilding, behaviour when Redis is down
+internal/quota         limits: Redis scripts, leases, rebuilding, behaviour when Redis is down
 internal/usage         cumulative usage totals, written to Postgres
 internal/metrics       Prometheus metrics
 internal/store         Postgres queries and SQL migrations
