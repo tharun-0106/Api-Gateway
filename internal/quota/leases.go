@@ -89,7 +89,7 @@ func (l *Limiter) reserveLeased(ctx context.Context, c store.Customer) (Reservat
 	for {
 		res, rf := l.takeUnit(ctx, c)
 		if rf == nil {
-			if wait := l.local.take(c.ID, c.Plan.PerMinute); wait > 0 {
+			if wait := l.local.take(c.ID, l.share(c.Plan.PerMinute)); wait > 0 {
 				l.leases.giveBack(res.lease)
 				return Reservation{Decision: RateLimited, Limit: res.Limit, Remaining: res.Remaining + 1, RetryAfter: wait}, nil
 			}

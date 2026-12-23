@@ -105,7 +105,7 @@ func (l *Limiter) reportLease(ctx context.Context, le *lease) error {
 	return nil
 }
 
-// Close gives back all leases, so that other gateways need not wait for them to
+// Close leaves the group of live gateways and gives back all leases, so that other gateways need not wait for them to
 // expire. Call it once no more requests arrive. If one was cut off and could
 // still be sent, it counts as used.
 func (l *Limiter) Close(ctx context.Context) {
@@ -147,6 +147,7 @@ func (l *Limiter) Close(ctx context.Context) {
 		ls.mu.Unlock()
 		return l.release(ctx, le, total)
 	})
+	l.leave(ctx)
 	l.mu.Lock()
 	for k, b := range l.behind {
 		l.behind[k] = behind{period: b.period} // the last chance to compare is now

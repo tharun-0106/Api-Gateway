@@ -83,7 +83,10 @@ type Limiter struct {
 
 	period atomic.Pointer[Period] // Redis's current month, as last seen
 	down   atomic.Bool            // so an outage is logged once, not per request
-	local  *buckets               // rate limits of leased requests, and while Redis is unreachable
+	// Live gateways that share the per-minute limits; 1 without leases.
+	gateways    atomic.Int64
+	gatewaysKey string
+	local       *buckets // rate limits of leased requests, and while Redis is unreachable
 
 	mu       sync.Mutex
 	rebuilds map[rebuildKey]*rebuild
@@ -109,16 +112,18 @@ type rebuild struct {
 // NewLimiter returns a limiter over rdb, which rebuilds missing quota from total.
 func NewLimiter(rdb *redis.Client, opts Options, total Total, clk clock.Clock, log *slog.Logger) *Limiter {
 	l := &Limiter{
-		scripts:  scripts{rdb: rdb, timeout: opts.Timeout, onCall: opts.OnCall},
-		open:     opts.Open,
-		decided:  opts.OnDecision,
-		total:    total,
-		clk:      clk,
-		log:      log,
-		local:    newBuckets(clk),
-		rebuilds: map[rebuildKey]*rebuild{},
-		behind:   map[rebuildKey]behind{},
+		scripts:     scripts{rdb: rdb, timeout: opts.Timeout, onCall: opts.OnCall},
+		open:        opts.Open,
+		decided:     opts.OnDecision,
+		total:       total,
+		clk:         clk,
+		log:         log,
+		local:       newBuckets(clk),
+		gatewaysKey: gatewaysKey,
+		rebuilds:    map[rebuildKey]*rebuild{},
+		behind:      map[rebuildKey]behind{},
 	}
+	l.gateways.Store(1)
 	if opts.Batch != nil {
 		l.leases = newLeases(*opts.Batch)
 	}
@@ -159,7 +164,7 @@ func (l *Limiter) unchecked(c store.Customer) Reservation {
 		Decision: Allowed, Limit: c.Plan.PerMonth, Remaining: Unknown,
 		customerID: c.ID, period: PeriodAt(l.clk.Now()),
 	}
-	if wait := l.local.take(c.ID, c.Plan.PerMinute); wait > 0 {
+	if wait := l.local.take(c.ID, l.share(c.Plan.PerMinute)); wait > 0 {
 		r.Decision, r.RetryAfter = RateLimited, wait
 	}
 	return r
@@ -352,6 +357,10 @@ func (l *Limiter) Run(ctx context.Context) {
 		// Apart from the rest, which can wait for Postgres: leases must be
 		// renewed in time.
 		wg.Go(func() { l.every(ctx, l.leases.opts.ReportInterval, l.reportLeases) })
+		wg.Go(func() {
+			l.beat(ctx)
+			l.every(ctx, heartbeatInterval, l.beat)
+		})
 	}
 	l.every(ctx, rebuildRetry, func(ctx context.Context) {
 		l.sweep()

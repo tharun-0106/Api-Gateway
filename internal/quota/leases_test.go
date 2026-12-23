@@ -412,12 +412,13 @@ func TestRunReportsLeases(t *testing.T) {
 	f := newFixture(t)
 	f.restoreTo(0)
 	g := newGateway(t, "a", redistest.URL(t), 50, &record{})
+	g.gatewaysKey = "gateways:{" + f.id + "}"
 	g.serve(f.customer(plan(1000, 1000)), 7)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { defer close(done); g.Run(ctx) }()
 	defer func() { cancel(); <-done }()
-	eventually(t, "both tickers", func() bool { return g.clk.Waiters() == 2 })
+	eventually(t, "three tickers", func() bool { return g.clk.Waiters() == 3 })
 	g.clk.Advance(time.Second)
 	eventually(t, "a report", func() bool { used, _ := f.counts(); return used == 7 })
 }
@@ -428,6 +429,7 @@ func TestReportingStopsWhenRedisIsAway(t *testing.T) {
 	t.Parallel()
 	f, relay := newFixture(t), redistest.NewRelay(t)
 	g := newGateway(t, "a", relay.URL, 50, &record{})
+	g.gatewaysKey = "gateways:{" + f.id + "}"
 	g.leases.opts.LeaseTime = time.Hour // real time passes in Redis, more on a busy machine
 	const customers = 50
 	for range customers {
