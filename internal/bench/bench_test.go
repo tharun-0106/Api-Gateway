@@ -1,0 +1,129 @@
+package bench
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"api-gateway/internal/load"
+	"api-gateway/internal/stack"
+)
+
+func TestTablesUseSetupsThatAreMeasured(t *testing.T) {
+	measured := map[key]bool{}
+	for _, s := range setups {
+		for _, kind := range s.loads {
+			k := key{s.name, kind}
+			if measured[k] {
+				t.Errorf("%v is measured twice", k)
+			}
+			measured[k] = true
+		}
+	}
+	used := map[key]bool{}
+	for _, table := range tables {
+		for _, row := range table.rows {
+			for _, c := range table.cols {
+				k := key{row.setup, c.kind}
+				if !measured[k] {
+					t.Errorf("table %q needs %v, which is not measured", table.title, k)
+				}
+				used[k] = true
+			}
+		}
+	}
+	for k := range measured {
+		if !used[k] {
+			t.Errorf("%v is measured, but in no table", k)
+		}
+	}
+}
+
+func result(completed int64, p99 time.Duration, calls int64) load.Result {
+	return load.Result{Seconds: 10, Completed: completed, P99: p99, Used: load.Counters{RedisCalls: calls}}
+}
+
+func TestCells(t *testing.T) {
+	ms := time.Millisecond
+	m := Measured{
+		{"a", Busy}:  {result(30_000, 0, 30_000), result(10_000, 0, 5_000), result(20_000, 0, 20_000)},
+		{"a", Fixed}: {result(100, 4*ms, 25), result(100, 2*ms, 25)},
+		{"b", Busy}:  {result(0, 0, 0)},
+	}
+	for _, tc := range []struct {
+		c     column
+		setup string
+		want  string
+	}{
+		{busyRate, "a", "2000 (1000 to 3000)"},
+		{callsBusy, "a", "1.000 (0.500 to 1.000)"},
+		{p99, "a", "3.00 (2.00 to 4.00)"},
+		{calls, "a", "0.250 (0.250 to 0.250)"},
+		{callsBusy, "b", "0.000"},
+		{p99, "b", "-"},
+	} {
+		if got := tc.c.cell(m, tc.setup); got != tc.want {
+			t.Errorf("%s of %s: %q, want %q", tc.c.title, tc.setup, got, tc.want)
+		}
+	}
+	if got := m.overAll(Fixed, func(r load.Result) float64 { return millis(r.P99) }, larger); got != 4 {
+		t.Errorf("largest p99 is %v", got)
+	}
+}
+
+func TestMarkdownHasEveryTable(t *testing.T) {
+	m := Measured{}
+	for _, s := range setups {
+		for _, kind := range s.loads {
+			m[key{s.name, kind}] = []load.Result{result(100, time.Millisecond, 7)}
+		}
+	}
+	text := (&Report{Command: "make bench", Measured: m, Repeated: []string{"Docker stalled"}}).Markdown()
+	for _, table := range tables {
+		if !strings.Contains(text, "### "+table.title+"\n") {
+			t.Errorf("no table %q", table.title)
+		}
+		for _, row := range table.rows {
+			if !strings.Contains(text, "\n| "+row.label+" | ") {
+				t.Errorf("table %q has no row %q", table.title, row.label)
+			}
+		}
+	}
+	if strings.Contains(text, "| - |") || !strings.Contains(text, "Docker stalled") {
+		t.Errorf("something is missing:\n%s", text)
+	}
+}
+
+func TestCheckReceived(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		received map[string]int
+		want     string
+	}{
+		{"all once", map[string]int{"0": 1, "1": 1}, ""},
+		{"one twice", map[string]int{"0": 1, "1": 2}, "request 1 reached the backends 2 times"},
+		{"one missing", map[string]int{"0": 1}, "2 requests were sent and 1 reached a backend"},
+	} {
+		err := checkReceived(tc.received, 2)
+		var wrong *CheckError
+		if tc.want == "" && err != nil || tc.want != "" && (!errors.As(err, &wrong) || err.Error() != tc.want) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+}
+
+func TestOptions(t *testing.T) {
+	made := slices.Repeat([]stack.Customer{{ID: "c", Key: "k"}}, 2000)
+	cfg := Config{Rate: 700, WarmUp: time.Second, Measure: time.Minute}
+	busy := options(setup{}, Busy, 3, cfg, made)
+	if busy.Rate != 0 || busy.Clients != clients || len(busy.Keys) != customers || len(busy.Targets) != stack.Gateways ||
+		busy.GatewayRedis != "redis:6379" || busy.Seed != 3 {
+		t.Errorf("busy: %+v", busy)
+	}
+	fixed := options(setup{settings: stack.Settings{RedisDelay: time.Second}}, Fixed, 3, cfg, made)
+	if fixed.Rate != 700 || fixed.Clients != 0 || fixed.Redis != "redis:6379" || fixed.GatewayRedis != "delay:6379" {
+		t.Errorf("fixed: %+v", fixed)
+	}
+}

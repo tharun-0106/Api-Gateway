@@ -23,9 +23,10 @@ x-gateway: &gateway
     BATCH_SIZE: ${STACK_BATCH_SIZE:-}
     REPORT_INTERVAL: ${STACK_REPORT_INTERVAL:-}
     REDIS_URL: ${STACK_REDIS_URL:-redis://redis:6379/0}
-  # The runner reads each gateway's session ID from its log.
+    GOMAXPROCS: ${STACK_GATEWAY_PROCS:-}
+  # The crash tests read each gateway's session ID from its log.
   logging:
-    driver: json-file
+    driver: ${STACK_LOG_DRIVER:-json-file}
     options: { max-size: 20m, max-file: "2" }
 
 x-backend: &backend

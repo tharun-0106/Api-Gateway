@@ -98,24 +98,40 @@ type Settings struct {
 	BatchSize      int
 	ReportInterval time.Duration
 	RedisDelay     time.Duration // added to every reply of Redis
+	Procs          int           // GOMAXPROCS
+	// DropLogs throws away what the gateways log. They still write it. Docker needs
+	// more CPU time to store a line per request than Redis does to count them.
+	DropLogs bool
+}
+
+// RedisHost is the service that the gateways use as Redis.
+func (s Settings) RedisHost() string {
+	if s.RedisDelay > 0 {
+		return delayProxy
+	}
+	return Redis
 }
 
 func (s Settings) env() []string {
 	env := []string{"STACK_GATEWAY_IMAGE=" + cmp.Or(s.Image, NormalImage), "STACK_QUOTA_MODE=" + cmp.Or(s.Mode, "simple")}
 	// Always set, so that a variable in the caller's shell cannot get in.
-	size, interval := "", ""
+	size, interval, procs := "", "", ""
 	if s.BatchSize > 0 {
 		size = strconv.Itoa(s.BatchSize)
 	}
 	if s.ReportInterval > 0 {
 		interval = s.ReportInterval.String()
 	}
-	redis := Redis
-	if s.RedisDelay > 0 {
-		redis = delayProxy
+	if s.Procs > 0 {
+		procs = strconv.Itoa(s.Procs)
 	}
-	return append(env, "STACK_BATCH_SIZE="+size, "STACK_REPORT_INTERVAL="+interval,
-		"STACK_REDIS_URL=redis://"+redis+":6379/0", "STACK_REDIS_DELAY="+s.RedisDelay.String())
+	logs := ""
+	if s.DropLogs {
+		logs = "none"
+	}
+	return append(env, "STACK_LOG_DRIVER="+logs, "STACK_BATCH_SIZE="+size, "STACK_REPORT_INTERVAL="+interval,
+		"STACK_REDIS_URL=redis://"+s.RedisHost()+":6379/0", "STACK_REDIS_DELAY="+s.RedisDelay.String(),
+		"STACK_GATEWAY_PROCS="+procs)
 }
 
 // Stack is a Compose stack of its own. The addresses are on this machine.
@@ -250,15 +266,25 @@ func (s *Stack) Control(ctx context.Context, command string, services ...string)
 	return err
 }
 
+// AwaitReady waits until gateway i, which was just started, is ready.
+func (s *Stack) AwaitReady(ctx context.Context, i int) error {
+	ctx, cancel := context.WithTimeout(ctx, StartTimeout)
+	defer cancel()
+	for s.once(ctx, http.MethodGet, s.Admins[i]+"/readyz", nil) != nil {
+		if err := Sleep(ctx, 50*time.Millisecond); err != nil {
+			return fmt.Errorf("gateway%d did not get ready: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
 // AwaitSession waits until gateway i, which was just started, is ready, and returns
 // the ID of its new session. seen has the IDs of earlier ones.
 func (s *Stack) AwaitSession(ctx context.Context, i int, seen map[string]bool) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, StartTimeout)
 	defer cancel()
-	for s.once(ctx, http.MethodGet, s.Admins[i]+"/readyz", nil) != nil {
-		if err := Sleep(ctx, 50*time.Millisecond); err != nil {
-			return "", fmt.Errorf("gateway%d did not get ready: %w", i+1, err)
-		}
+	if err := s.AwaitReady(ctx, i); err != nil {
+		return "", err
 	}
 	for {
 		// Far enough back to reach the start of the log of this session.

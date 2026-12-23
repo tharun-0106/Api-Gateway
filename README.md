@@ -410,6 +410,7 @@ reports every bad value at once and exits. Error messages never include secrets.
 cmd/gateway            gateway entry point
 cmd/backend            demo backend entry point
 cmd/migrate            applies database migrations, then exits
+cmd/bench              runs the benchmarks
 cmd/chaos              runs the crash tests
 internal/gateway       wires the parts together; client and admin servers, shutdown
 internal/auth          API key check and its cache
@@ -426,6 +427,7 @@ internal/clock         clock interface with real and fake versions, so tests nev
 internal/config        settings from environment variables
 internal/probe         self health check for distroless containers
 internal/demobackend   demo backend
+internal/bench         benchmarks: what is compared, checks, tables
 internal/chaos         crash tests: faults, load, checks, results
 internal/stack         throwaway Compose stacks for tests, and gateways built with changed source
 ```
