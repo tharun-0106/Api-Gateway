@@ -65,8 +65,13 @@ jobs:
     # Checks that the Compose stack builds and every service turns healthy.
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [simple, batch]
     steps:
       - uses: actions/checkout@v7
+      - run: make .env && sed -i 's/^QUOTA_MODE=.*/QUOTA_MODE=${{ matrix.mode }}/' .env
       - run: make up
       - name: Create a customer and an API key through the admin API
         run: |
@@ -107,12 +112,20 @@ jobs:
             case $code in 200) served=$((served + 1));; 429) limited=$((limited + 1));; esac
           done
           echo "served $served, limited $limited"
-          # 10 a minute at once, plus one for every 6 s the loop took.
+          # simple: 10 a minute at once, plus one for every 6 s the loop took.
+          # batch: 4 at once on each of three gateways, plus one each after 15 s.
           test "$served" -ge 10; test "$served" -le 13; test $((served + limited)) -eq 20
           sleep 3 # usage is written every second
           curl -fsS -H "Authorization: Bearer $token" \
             "http://127.0.0.1:9091/admin/customers/$customer/usage" | tee /dev/stderr | grep -q "\"used\":$served,"
       - run: curl -fsS http://127.0.0.1:9091/metrics | grep '^gateway_'
+      - name: Stopping the gateways gives back every lease
+        if: matrix.mode == 'batch'
+        run: |
+          curl -fsS http://127.0.0.1:9091/metrics | grep -q '^gateway_live_gateways 3$'
+          curl -fsS http://127.0.0.1:9091/metrics | grep -q '^gateway_leases_total{event="granted"}'
+          docker compose stop gateway1 gateway2 gateway3
+          test -z "$(docker compose exec -T redis redis-cli --scan --pattern 'lease*')"
       - if: failure()
         run: docker compose logs
       - if: always()
