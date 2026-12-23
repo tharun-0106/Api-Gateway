@@ -9,7 +9,10 @@ import (
 )
 
 func batch(size int) BatchOptions {
-	return BatchOptions{Gateway: "gw1", Size: size, LeaseTime: 10 * time.Second}
+	return BatchOptions{
+		Gateway: "gw1", Size: size, LeaseTime: 10 * time.Second, Margin: 2 * time.Second,
+		ReportInterval: time.Second,
+	}
 }
 
 // lease asks for a lease and returns its ID too.
@@ -75,18 +78,10 @@ func (f *fixture) expire(id string) {
 // want checks the customer's counts and number of leases.
 func (f *fixture) want(when string, used, leased, leases int64) {
 	f.t.Helper()
-	v, err := f.rdb.HMGet(f.t.Context(), quotaKey(f.id, f.period), "used", "leased").Result()
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	number := func(v any) int64 {
-		s, _ := v.(string)
-		n, _ := strconv.ParseInt(s, 10, 64)
-		return n
-	}
+	u, l := f.counts()
 	n := f.rdb.ZCard(f.t.Context(), leasesKey(f.id, f.period)).Val()
-	if number(v[0]) != used || number(v[1]) != leased || n != leases {
-		f.t.Fatalf("%s: used %d, leased %d, %d leases; want %d, %d and %d", when, number(v[0]), number(v[1]), n, used, leased, leases)
+	if u != used || l != leased || n != leases {
+		f.t.Fatalf("%s: used %d, leased %d, %d leases; want %d, %d and %d", when, u, l, n, used, leased, leases)
 	}
 }
 

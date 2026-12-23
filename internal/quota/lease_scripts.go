@@ -32,6 +32,9 @@ type BatchOptions struct {
 	Gateway   string        // identifies this gateway's leases
 	Size      int           // most requests in one lease
 	LeaseTime time.Duration // until Redis takes back a lease that is not renewed
+	Margin    time.Duration // a lease is not used for this long before that
+
+	ReportInterval time.Duration
 }
 
 type acquireReply struct {

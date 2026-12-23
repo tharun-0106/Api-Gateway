@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,6 +26,9 @@ type Options struct {
 	// them. They are still counted for billing, and limited per minute within
 	// this gateway.
 	Open bool
+	// Batch serves requests from leases held in memory. If nil, every request
+	// asks Redis.
+	Batch *BatchOptions
 
 	// For metrics; either may be nil.
 	OnCall     func(script string, err error)
@@ -62,14 +64,17 @@ type Reservation struct {
 	customerID string
 	period     Period
 	gen        string // empty if nothing was reserved in Redis
+	lease      *lease // set if the request was taken from a lease
 }
 
 // Period is the month this request counts toward, fixed when it was reserved.
 func (r Reservation) Period() string { return r.period.Name }
 
-// Limiter enforces plans with one Redis script per request.
+// Limiter enforces plans, either with one Redis script per request or from
+// leases that it holds in memory.
 type Limiter struct {
 	scripts scripts
+	leases  *leases // nil: ask Redis for every request
 	open    bool
 	decided func(decision string)
 	total   Total
@@ -78,11 +83,17 @@ type Limiter struct {
 
 	period atomic.Pointer[Period] // Redis's current month, as last seen
 	down   atomic.Bool            // so an outage is logged once, not per request
-	local  *buckets               // rate limits while Redis is unreachable
+	local  *buckets               // rate limits of leased requests, and while Redis is unreachable
 
 	mu       sync.Mutex
 	rebuilds map[rebuildKey]*rebuild
-	behind   map[rebuildKey]Period // requests were sent that Redis does not count
+	behind   map[rebuildKey]behind // requests were sent that Redis may not count
+}
+
+// behind is a customer whose count in Redis has to be compared with the record.
+type behind struct {
+	period Period
+	after  time.Time // not before this
 }
 
 type rebuildKey struct{ customer, period string }
@@ -106,7 +117,10 @@ func NewLimiter(rdb *redis.Client, opts Options, total Total, clk clock.Clock, l
 		log:      log,
 		local:    newBuckets(clk),
 		rebuilds: map[rebuildKey]*rebuild{},
-		behind:   map[rebuildKey]Period{},
+		behind:   map[rebuildKey]behind{},
+	}
+	if opts.Batch != nil {
+		l.leases = newLeases(*opts.Batch)
 	}
 	p := PeriodAt(clk.Now()) // a first guess; Redis corrects it
 	l.period.Store(&p)
@@ -117,7 +131,11 @@ func NewLimiter(rdb *redis.Client, opts Options, total Total, clk clock.Clock, l
 // why not. The error is ErrUnavailable, or the context's if the client left.
 // With Options.Open there is no ErrUnavailable: the request is allowed.
 func (l *Limiter) Reserve(ctx context.Context, c store.Customer) (Reservation, error) {
-	r, err := l.reserve(ctx, c)
+	reserve := l.reserve
+	if l.leases != nil {
+		reserve = l.reserveLeased
+	}
+	r, err := reserve(ctx, c)
 	unavailable := errors.Is(err, ErrUnavailable)
 	if l.open && unavailable {
 		r, err = l.unchecked(c), nil
@@ -187,40 +205,68 @@ func (l *Limiter) reserve(ctx context.Context, c store.Customer) (Reservation, e
 // Sent notes that r's request went to a backend. Call it after the request has
 // been counted. If Redis was not asked about it, Redis has to learn of it later.
 func (l *Limiter) Sent(r Reservation) {
-	if r.gen != "" {
+	if r.gen != "" || r.lease != nil && l.leases.noteSent(r.lease) {
 		return
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.behind[rebuildKey{r.customerID, r.period.Name}] = r.period
+	l.noteBehind(r.customerID, r.period)
 }
 
-// CatchUp raises Redis's counts to the usage record for customers whose
-// requests were sent without asking Redis. If Redis was only unreachable it
-// comes back with its old data, so nothing would trigger a rebuild, and the
-// customer would keep that much extra quota for the rest of the month.
-func (l *Limiter) CatchUp(ctx context.Context) {
+// noteBehind makes CatchUp compare a customer's quota with the usage record.
+func (l *Limiter) noteBehind(customerID string, p Period) {
 	l.mu.Lock()
-	behind := maps.Clone(l.behind)
+	defer l.mu.Unlock()
+	l.behind[rebuildKey{customerID, p.Name}] = behind{period: p}
+}
+
+// CatchUp raises Redis's counts to the usage record for customers with requests
+// that Redis may not know of: sent while it was unreachable, or under a lease
+// that expired before they were reported. Nothing else would trigger a rebuild,
+// and the customer would keep that much extra quota for the rest of the month.
+//
+// Unused quota in live leases can hide missing requests, so while there are any
+// the customer is looked at again after each lease time. Leases end when traffic
+// does, and shrink near the limit, so what they hide shrinks too.
+func (l *Limiter) CatchUp(ctx context.Context) {
+	now := l.clk.Now()
+	due := map[rebuildKey]Period{}
+	l.mu.Lock()
+	for k, b := range l.behind {
+		if !now.Before(b.after) {
+			due[k] = b.period
+		}
+	}
 	l.mu.Unlock()
-	if len(behind) == 0 || l.scripts.ping(ctx) != nil {
+	if len(due) == 0 || l.scripts.ping(ctx) != nil {
 		return
 	}
-	for k, p := range behind {
+	for k, p := range due {
 		// Cleared before the record is read: a request sent after that sets it
 		// again, so it cannot be missed.
 		l.mu.Lock()
 		delete(l.behind, k)
 		l.mu.Unlock()
-		used, err := l.restore(ctx, k.customer, p)
+		var err error
+		if l.leases != nil {
+			// Unused quota in an expired lease would hide missing requests.
+			_, err = l.scripts.reclaim(ctx, k.customer, p)
+		}
+		var used, leased int64
+		if err == nil {
+			used, leased, err = l.restore(ctx, k.customer, p)
+		}
 		if err != nil {
-			l.mu.Lock()
-			l.behind[k] = p
-			l.mu.Unlock()
-			l.log.Warn("cannot add usage from the outage to Redis; will retry", "err", err, "customer_id", k.customer)
+			l.noteBehind(k.customer, p)
+			l.log.Warn("cannot add recorded usage to Redis; will retry", "err", err, "customer_id", k.customer)
 			return
 		}
-		l.log.Info("usage from the outage added to Redis", "customer_id", k.customer, "period", p.Name, "used", used)
+		if leased > 0 && l.leases != nil {
+			l.mu.Lock()
+			if _, again := l.behind[k]; !again {
+				l.behind[k] = behind{period: p, after: now.Add(l.leases.opts.LeaseTime)}
+			}
+			l.mu.Unlock()
+		}
+		l.log.Info("recorded usage added to Redis", "customer_id", k.customer, "period", p.Name, "used", used)
 	}
 }
 
@@ -228,6 +274,10 @@ func (l *Limiter) CatchUp(ctx context.Context) {
 // Redis counts one request too many, which never gives quota away. It is not
 // tried again, because the first try may have worked.
 func (l *Limiter) Release(ctx context.Context, r Reservation) {
+	if r.lease != nil {
+		l.leases.giveBack(r.lease)
+		return
+	}
 	if r.gen == "" {
 		return
 	}
@@ -259,7 +309,7 @@ func (l *Limiter) rebuild(ctx context.Context, customerID string, p Period) erro
 }
 
 func (l *Limiter) runRebuild(ctx context.Context, k rebuildKey, p Period, rb *rebuild) {
-	used, err := l.restore(ctx, k.customer, p)
+	used, _, err := l.restore(ctx, k.customer, p)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	defer close(rb.done)
@@ -273,13 +323,14 @@ func (l *Limiter) runRebuild(ctx context.Context, k rebuildKey, p Period, rb *re
 	l.log.Info("quota rebuilt from the usage record", "customer_id", k.customer, "period", p.Name, "used", used)
 }
 
-// restore makes Redis count at least the recorded total, which it returns.
-func (l *Limiter) restore(ctx context.Context, customerID string, p Period) (int64, error) {
-	used, err := l.total(ctx, customerID, p.Name)
-	if err != nil {
-		return 0, fmt.Errorf("read recorded usage: %w", err)
+// restore makes Redis count at least the recorded total, which it returns with
+// the number of requests leased.
+func (l *Limiter) restore(ctx context.Context, customerID string, p Period) (used, leased int64, err error) {
+	if used, err = l.total(ctx, customerID, p.Name); err != nil {
+		return 0, 0, fmt.Errorf("read recorded usage: %w", err)
 	}
-	return used, l.scripts.restore(ctx, customerID, p, used)
+	leased, err = l.scripts.restore(ctx, customerID, p, used)
+	return used, leased, err
 }
 
 func (l *Limiter) noteDown(err error) {
@@ -296,15 +347,28 @@ func (l *Limiter) noteUp() {
 
 // Run does the limiter's periodic work until ctx ends.
 func (l *Limiter) Run(ctx context.Context) {
-	t := l.clk.NewTicker(rebuildRetry)
+	var wg sync.WaitGroup
+	if l.leases != nil {
+		// Apart from the rest, which can wait for Postgres: leases must be
+		// renewed in time.
+		wg.Go(func() { l.every(ctx, l.leases.opts.ReportInterval, l.reportLeases) })
+	}
+	l.every(ctx, rebuildRetry, func(ctx context.Context) {
+		l.sweep()
+		l.CatchUp(ctx)
+	})
+	wg.Wait()
+}
+
+func (l *Limiter) every(ctx context.Context, interval time.Duration, fn func(context.Context)) {
+	t := l.clk.NewTicker(interval)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C():
-			l.sweep()
-			l.CatchUp(ctx)
+			fn(ctx)
 		}
 	}
 }

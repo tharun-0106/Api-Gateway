@@ -54,18 +54,28 @@ func (f *fixture) take(p store.Plan) reserveReply {
 
 func (f *fixture) restoreTo(used int64) {
 	f.t.Helper()
-	if err := f.restore(f.t.Context(), f.id, f.period, used); err != nil {
+	if _, err := f.restore(f.t.Context(), f.id, f.period, used); err != nil {
 		f.t.Fatal(err)
 	}
 }
 
+// used returns what is no longer available: used requests and leased ones.
 func (f *fixture) used() int64 {
 	f.t.Helper()
-	n, err := f.rdb.HGet(f.t.Context(), quotaKey(f.id, f.period), "used").Int64()
-	if err != nil {
+	used, leased := f.counts()
+	return used + leased
+}
+
+func (f *fixture) counts() (used, leased int64) {
+	f.t.Helper()
+	q := struct {
+		Used   int64 `redis:"used"`
+		Leased int64 `redis:"leased"`
+	}{}
+	if err := f.rdb.HMGet(f.t.Context(), quotaKey(f.id, f.period), "used", "leased").Scan(&q); err != nil {
 		f.t.Fatal(err)
 	}
-	return n
+	return q.Used, q.Leased
 }
 
 // elapse makes the rate limit look d older, instead of waiting for d.
@@ -307,7 +317,7 @@ func TestConcurrentRestoresCountOnce(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 20 {
 		wg.Go(func() {
-			if err := f.restore(t.Context(), f.id, f.period, 70); err != nil {
+			if _, err := f.restore(t.Context(), f.id, f.period, 70); err != nil {
 				t.Error(err)
 			}
 		})

@@ -101,17 +101,18 @@ func (s scripts) reserve(ctx context.Context, customerID string, p Period, plan 
 	return reserveReply{}, fmt.Errorf("reserve quota: unexpected reply %v", v)
 }
 
-// restore makes Redis count at least used, the recorded total.
-func (s scripts) restore(ctx context.Context, customerID string, p Period, used int64) error {
+// restore makes Redis count at least used, the recorded total. It returns how
+// much is leased.
+func (s scripts) restore(ctx context.Context, customerID string, p Period, used int64) (int64, error) {
 	ctx, cancel := s.callContext(ctx)
 	defer cancel()
-	err := restoreScript.Run(ctx, s.rdb, []string{quotaKey(customerID, p)},
-		used, rand.Text(), p.end+int64(keepAfterPeriod/time.Second)).Err()
+	leased, err := restoreScript.Run(ctx, s.rdb, []string{quotaKey(customerID, p)},
+		used, rand.Text(), p.end+int64(keepAfterPeriod/time.Second)).Int64()
 	s.observe("restore", err)
 	if err != nil {
-		return fmt.Errorf("restore quota: %w", err)
+		return 0, fmt.Errorf("restore quota: %w", err)
 	}
-	return nil
+	return leased, nil
 }
 
 // release gives back one request reserved under generation gen.

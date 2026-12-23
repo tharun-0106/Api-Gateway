@@ -9,6 +9,7 @@
 --
 -- KEYS: quota hash
 -- ARGV: recorded total, generation to use if new, when the key expires (Unix seconds)
+-- Returns "leased". Unused quota in there may have hidden missing requests.
 
 local quota = redis.call('HMGET', KEYS[1], 'used', 'leased')
 local missing = tonumber(ARGV[1]) - tonumber(quota[1] or 0) - tonumber(quota[2] or 0)
@@ -18,4 +19,4 @@ end
 if redis.call('HSETNX', KEYS[1], 'gen', ARGV[2]) == 1 then
   redis.call('EXPIREAT', KEYS[1], ARGV[3])
 end
-return redis.call('HGET', KEYS[1], 'used')
+return tonumber(quota[2] or 0)

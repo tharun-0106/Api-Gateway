@@ -119,7 +119,7 @@ func TestWhatCounts(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := newFixture(t)
-			l, _ := newLimiter(t, redistest.URL(t), &record{used: 10})
+			l, _ := newLimiter(t, nil, redistest.URL(t), &record{used: 10})
 			var backends []string
 			if tc.deadFirst || tc.backend == nil {
 				backends = append(backends, closedPort(t))
@@ -153,7 +153,7 @@ func TestWhatCounts(t *testing.T) {
 func TestClientLeavingMidRequestCounts(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	l, _ := newLimiter(t, redistest.URL(t), &record{})
+	l, _ := newLimiter(t, nil, redistest.URL(t), &record{})
 	arrived := make(chan struct{})
 	b := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		close(arrived)
@@ -184,7 +184,7 @@ func TestClientGoneBeforeSendingIsReleased(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	f.restoreTo(0) // so there is no rebuild to wait for
-	l, _ := newLimiter(t, redistest.URL(t), &record{})
+	l, _ := newLimiter(t, nil, redistest.URL(t), &record{})
 	c := f.customer(plan(100, 100))
 	s := serveLimited(t, l, c, true, closedPort(t))
 	ctx, cancel := context.WithCancel(auth.WithCustomer(t.Context(), c))
@@ -215,7 +215,7 @@ func TestRefusals(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
-			l, _ := newLimiter(t, redistest.URL(t), &record{})
+			l, _ := newLimiter(t, nil, redistest.URL(t), &record{})
 			s := serveLimited(t, l, f.customer(tc.plan), true, b.URL)
 			reached.Store(0)
 
@@ -251,7 +251,7 @@ func TestQuotaUnavailableIs503(t *testing.T) {
 	f := newFixture(t)
 	relay := redistest.NewRelay(t)
 	relay.Cut()
-	l, _ := newLimiter(t, relay.URL, &record{})
+	l, _ := newLimiter(t, nil, relay.URL, &record{})
 	s := serveLimited(t, l, f.customer(plan(100, 100)), true, closedPort(t))
 	a, err := send(t.Context(), s.URL, nil)
 	if err != nil || a.status != http.StatusServiceUnavailable || a.msg != "cannot check quota right now" {

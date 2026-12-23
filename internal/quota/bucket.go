@@ -7,9 +7,10 @@ import (
 	"api-gateway/internal/clock"
 )
 
-// buckets limits requests per minute within this gateway alone, for when Redis
-// is unreachable. Each bucket is stored as in reserve.lua: the time at which
-// it will be full again. A customer without an entry has a full bucket.
+// buckets limits requests per minute within this gateway alone, for requests
+// served from a lease and for when Redis is unreachable. Each bucket is stored as
+// in reserve.lua: the time at which it will be full again. A customer without an
+// entry has a full bucket.
 type buckets struct {
 	clk  clock.Clock
 	mu   sync.Mutex
