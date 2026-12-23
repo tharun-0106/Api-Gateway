@@ -12,15 +12,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"api-gateway/internal/chaos"
+	"api-gateway/internal/stack"
 )
 
 const (
@@ -57,13 +56,13 @@ func run(ctx context.Context, runs int, seed uint64, stacks int, only, out strin
 	began := time.Now()
 	report := chaos.Report{
 		Command: fmt.Sprintf("make chaos RUNS=%d SEED=%d", runs, seed),
-		Commit:  commit(ctx), Machine: machine(ctx), Date: began,
+		Commit:  stack.Commit(ctx), Machine: stack.Machine(ctx), Date: began,
 	}
 	if only != "" {
 		report.Command = fmt.Sprintf("go run ./cmd/chaos -runs %d -seed %d -only %q", runs, seed, only)
 	}
 	fmt.Println("building images")
-	if err := chaos.BuildImages(ctx, "."); err != nil {
+	if err := stack.BuildImages(ctx, "."); err != nil {
 		return false, err
 	}
 
@@ -166,18 +165,18 @@ func runAll(ctx context.Context, stacks int, all []*job) error {
 
 // work does jobs on a stack of its own until there are none left.
 func work(ctx context.Context, name string, queue <-chan *job) (err error) {
-	stack, err := chaos.StartStack(ctx, ".", name)
+	st, err := stack.Start(ctx, ".", "chaos-"+name)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if stack != nil {
-			err = errors.Join(err, stack.Remove(context.WithoutCancel(ctx)))
+		if st != nil {
+			err = errors.Join(err, st.Remove(context.WithoutCancel(ctx)))
 		}
 	}()
 	for j := range queue {
 		for range attempts {
-			err := j.do(ctx, stack)
+			err := j.do(ctx, st)
 			if err == nil {
 				break
 			}
@@ -187,11 +186,11 @@ func work(ctx context.Context, name string, queue <-chan *job) (err error) {
 			fmt.Println("broke off:", err)
 			j.broke = append(j.broke, err)
 			// Something may still be paused or running, so begin with a new stack.
-			if err := stack.Remove(ctx); err != nil {
+			if err := st.Remove(ctx); err != nil {
 				return err
 			}
-			stack = nil
-			if stack, err = chaos.StartStack(ctx, ".", name); err != nil {
+			st = nil
+			if st, err = stack.Start(ctx, ".", "chaos-"+name); err != nil {
 				return err
 			}
 		}
@@ -199,8 +198,8 @@ func work(ctx context.Context, name string, queue <-chan *job) (err error) {
 	return nil
 }
 
-func (j *job) do(ctx context.Context, stack *chaos.Stack) error {
-	image := chaos.NormalImage
+func (j *job) do(ctx context.Context, st *stack.Stack) error {
+	image := stack.NormalImage
 	if j.broken != nil {
 		var err error
 		if image, err = j.broken.BuildImage(ctx, "."); err != nil {
@@ -208,11 +207,11 @@ func (j *job) do(ctx context.Context, stack *chaos.Stack) error {
 		}
 	}
 	// New containers for every job, which also keeps their logs short.
-	if err := stack.UseGateways(ctx, image, j.mode); err != nil {
+	if err := st.UseGateways(ctx, stack.Settings{Image: image, Mode: j.mode}); err != nil {
 		return err
 	}
 	one := func(seed uint64) (*chaos.Result, error) {
-		r, err := stack.Run(ctx, j.kind, seed)
+		r, err := chaos.Run(ctx, st, j.kind, seed)
 		if err != nil {
 			return nil, fmt.Errorf("%s, seed %d: %w", j.name(), seed, err)
 		}
@@ -248,28 +247,4 @@ func verdict(r *chaos.Result) string {
 		}
 	}
 	return strings.Join(s, "; ")
-}
-
-func output(ctx context.Context, name string, args ...string) string {
-	b, err := exec.CommandContext(ctx, name, args...).Output() //nolint:gosec // fixed commands
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
-}
-
-func commit(ctx context.Context) string {
-	c := output(ctx, "git", "rev-parse", "--short", "HEAD")
-	if c == "" {
-		return "unknown"
-	}
-	if output(ctx, "git", "status", "--porcelain", "--", ".", ":!docs/RESULTS.md") != "" {
-		c += " with uncommitted changes"
-	}
-	return c
-}
-
-func machine(ctx context.Context) string {
-	docker := output(ctx, "docker", "info", "--format", "Docker {{.ServerVersion}} with {{.NCPU}} CPUs and {{.MemTotal}} bytes of memory")
-	return fmt.Sprintf("%s/%s, %d CPU threads, %s; %s", runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), docker, runtime.Version())
 }

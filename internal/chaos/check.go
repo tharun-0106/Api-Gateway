@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"slices"
 	"time"
+
+	"api-gateway/internal/stack"
 )
 
 // Session is one life of a gateway process.
@@ -142,7 +144,7 @@ func (o *Observed) lastSafe(t time.Duration) time.Duration {
 	for _, e := range o.Events {
 		// While Postgres is paused writes time out. The first one after that may
 		// have to wait for the timeout of the one before it.
-		if e.Target == Postgres && e.Applied.From < t && t < e.Undone.To+postgresTimeout+flushInterval+slack {
+		if e.Target == stack.Postgres && e.Applied.From < t && t < e.Undone.To+postgresTimeout+flushInterval+slack {
 			safe = min(safe, e.Applied.From-flushInterval-slack)
 		}
 	}
@@ -171,7 +173,7 @@ func (o *Observed) checkBilling(j *Judged, bySession [][]Request) [][]int64 {
 		alive := s.lastAlive(bySession[i])
 		safe := o.lastSafe(alive)
 		paused := slices.ContainsFunc(o.Events, func(e Event) bool {
-			return e.Action == Pause && e.Target == GatewayName(s.Gateway) && s.Started < e.Applied.From && e.Applied.From < s.Ended.From
+			return e.Action == Pause && e.Target == stack.GatewayName(s.Gateway) && s.Started < e.Applied.From && e.Applied.From < s.Ended.From
 		})
 		lost[i] = make([]int64, len(o.Customers))
 		for c, customer := range o.Customers {
@@ -235,7 +237,7 @@ func (o *Observed) checkBilling(j *Judged, bySession [][]Request) [][]int64 {
 func (o *Observed) checkLimits(j *Judged, bySession [][]Request, lost [][]int64) {
 	var restarts []Event
 	for _, e := range o.Events {
-		if e.Target == Redis && e.Action == Kill {
+		if e.Target == stack.Redis && e.Action == Kill {
 			restarts = append(restarts, e)
 		}
 	}
@@ -320,7 +322,7 @@ func (o *Observed) checkStaleLeases(j *Judged, bySession [][]Request) {
 		if e.Action != Pause || e.For <= leaseTime {
 			continue
 		}
-		if e.Target == Redis {
+		if e.Target == stack.Redis {
 			// The last renewal was sent before the pause took hold.
 			deadline := e.Applied.To + leaseTime - leaseMargin
 			served := 0
@@ -337,7 +339,7 @@ func (o *Observed) checkStaleLeases(j *Judged, bySession [][]Request) {
 			continue
 		}
 		for i, s := range o.Sessions {
-			if GatewayName(s.Gateway) != e.Target || s.Started > e.Applied.From || s.Ended.To < e.Undone.To {
+			if stack.GatewayName(s.Gateway) != e.Target || s.Started > e.Applied.From || s.Ended.To < e.Undone.To {
 				continue
 			}
 			for c, customer := range o.Customers {

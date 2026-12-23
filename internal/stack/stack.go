@@ -1,7 +1,10 @@
-package chaos
+// Package stack runs throwaway Compose stacks for the crash tests and benchmarks.
+// They are separate from the one that `make up` starts.
+package stack
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -11,19 +14,42 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"api-gateway/internal/apikey"
+	"api-gateway/internal/store"
 )
 
+// Gateways is how many gateways a stack has.
+const Gateways = 3
+
+// The services of a stack, apart from the gateways and backends.
 const (
-	imagePrefix = "api-gateway-chaos/"
+	Redis    = "redis"
+	Postgres = "postgres"
+)
+
+// GatewayName is the service name of gateway i, counted from 0.
+func GatewayName(i int) string { return fmt.Sprintf("gateway%d", i+1) }
+
+const (
+	imagePrefix = "api-gateway-test/"
 	// NormalImage is the gateway as it is in the source.
-	NormalImage  = imagePrefix + "gateway"
-	startTimeout = 30 * time.Second
+	NormalImage = imagePrefix + "gateway"
+	// StartTimeout is how long a service may take to start.
+	StartTimeout = 30 * time.Second
+	// CallTimeout is for calls to Redis and Postgres from the runner.
+	CallTimeout = 5 * time.Second
 	// Docker's port forwarding sometimes stalls for a while. A call to a backend
 	// before or after the load is therefore tried again, on a new connection.
 	callTries = 5
 	tryTime   = 5 * time.Second
+	perMinute = 1_000_000 // requests, for every customer
 )
 
 // docker runs the Docker CLI in dir and returns what it printed.
@@ -53,30 +79,48 @@ func BuildImages(ctx context.Context, root string) error {
 	return nil
 }
 
-// Stack is a Compose stack of its own, apart from the one `make up` starts.
-type Stack struct {
-	root    string
-	project string
-	env     []string
-	image   string // of the gateways
-	mode    string // their quota mode
+// Settings are what a runner may change about the gateways. Everything else is the
+// default in .env.example, and so are values left at zero.
+type Settings struct {
+	Image          string // NormalImage if empty
+	Mode           string // quota mode
+	BatchSize      int
+	ReportInterval time.Duration
+}
 
-	clients  [Gateways]string // base URLs
-	admins   [Gateways]string
-	backends [3]string
-	redis    string // host:port
+func (s Settings) env() []string {
+	env := []string{"STACK_GATEWAY_IMAGE=" + cmp.Or(s.Image, NormalImage), "STACK_QUOTA_MODE=" + cmp.Or(s.Mode, "simple")}
+	// Always set, so that a variable in the caller's shell cannot get in.
+	size, interval := "", ""
+	if s.BatchSize > 0 {
+		size = strconv.Itoa(s.BatchSize)
+	}
+	if s.ReportInterval > 0 {
+		interval = s.ReportInterval.String()
+	}
+	return append(env, "STACK_BATCH_SIZE="+size, "STACK_REPORT_INTERVAL="+interval)
+}
+
+// Stack is a Compose stack of its own. The addresses are on this machine.
+type Stack struct {
+	Clients  [Gateways]string // base URLs
+	Admins   [Gateways]string
+	Backends [3]string
+	Redis    string // host:port
+	Settings Settings
+
+	root     string
+	project  string
+	env      []string
 	database string // URL
 	http     *http.Client
 }
 
-// StartStack starts a stack, except for its gateways. The name tells it apart from
+// Start starts a stack, except for its gateways. The name tells it apart from
 // other stacks that run at the same time.
-func StartStack(ctx context.Context, root, name string) (*Stack, error) {
-	s := &Stack{
-		root: root, project: "api-gateway-chaos-" + name, image: NormalImage, mode: "simple",
-		http: controlClient(),
-	}
-	ports, err := freePorts(ctx, 2*Gateways+len(s.backends)+2)
+func Start(ctx context.Context, root, name string) (*Stack, error) {
+	s := &Stack{root: root, project: "api-gateway-" + name, http: controlClient()}
+	ports, err := freePorts(ctx, 2*Gateways+len(s.Backends)+2)
 	if err != nil {
 		return nil, err
 	}
@@ -87,18 +131,18 @@ func StartStack(ctx context.Context, root, name string) (*Stack, error) {
 		return "127.0.0.1:" + p
 	}
 	for i := range Gateways {
-		s.clients[i] = "http://" + next(fmt.Sprintf("GATEWAY%d_HOST_PORT", i+1))
-		s.admins[i] = "http://" + next(fmt.Sprintf("GATEWAY%d_ADMIN_HOST_PORT", i+1))
+		s.Clients[i] = "http://" + next(fmt.Sprintf("GATEWAY%d_HOST_PORT", i+1))
+		s.Admins[i] = "http://" + next(fmt.Sprintf("GATEWAY%d_ADMIN_HOST_PORT", i+1))
 	}
-	for i := range s.backends {
-		s.backends[i] = "http://" + next(fmt.Sprintf("BACKEND%d_HOST_PORT", i+1))
+	for i := range s.Backends {
+		s.Backends[i] = "http://" + next(fmt.Sprintf("BACKEND%d_HOST_PORT", i+1))
 	}
-	s.redis = next("REDIS_HOST_PORT")
+	s.Redis = next("REDIS_HOST_PORT")
 	// The credentials from .env.example, repeated so that variables set in the
 	// caller's shell cannot replace them.
 	s.database = "postgres://gateway:change-me@" + next("POSTGRES_HOST_PORT") + "/gateway?sslmode=disable"
 	s.env = append(s.env, "POSTGRES_USER=gateway", "POSTGRES_PASSWORD=change-me", "POSTGRES_DB=gateway",
-		"CHAOS_ADMIN_TOKEN="+rand.Text()+rand.Text())
+		"STACK_ADMIN_TOKEN="+rand.Text()+rand.Text())
 
 	// Left over if an earlier run was interrupted.
 	if err := s.Remove(ctx); err != nil {
@@ -139,9 +183,9 @@ func freePorts(ctx context.Context, n int) ([]string, error) {
 func (s *Stack) compose(ctx context.Context, args ...string) error {
 	all := append([]string{
 		"compose", "-p", s.project, "--env-file", ".env.example",
-		"-f", "docker-compose.yml", "-f", "docker-compose.chaos.yml",
+		"-f", "docker-compose.yml", "-f", "docker-compose.test.yml",
 	}, args...)
-	_, err := docker(ctx, s.root, append(s.env, "CHAOS_GATEWAY_IMAGE="+s.image, "CHAOS_QUOTA_MODE="+s.mode), all...)
+	_, err := docker(ctx, s.root, append(slices.Clone(s.env), s.Settings.env()...), all...)
 	return err
 }
 
@@ -150,10 +194,10 @@ func (s *Stack) Remove(ctx context.Context) error {
 	return s.compose(ctx, "down", "-v", "--remove-orphans", "--timeout", "1")
 }
 
-// UseGateways replaces the gateways by ones with the given image and quota mode.
-// They do not run yet.
-func (s *Stack) UseGateways(ctx context.Context, image, mode string) error {
-	s.image, s.mode = image, mode
+// UseGateways replaces the gateways by ones with the given settings. They do not
+// run yet.
+func (s *Stack) UseGateways(ctx context.Context, settings Settings) error {
+	s.Settings = settings
 	args := []string{"up", "--no-start", "--no-build", "--no-deps", "--force-recreate"}
 	for i := range Gateways {
 		args = append(args, GatewayName(i))
@@ -163,8 +207,8 @@ func (s *Stack) UseGateways(ctx context.Context, image, mode string) error {
 
 func (s *Stack) container(service string) string { return s.project + "-" + service + "-1" }
 
-// control runs a docker command such as kill or start on services.
-func (s *Stack) control(ctx context.Context, command string, services ...string) error {
+// Control runs a docker command such as kill or start on services.
+func (s *Stack) Control(ctx context.Context, command string, services ...string) error {
 	args := []string{command}
 	for _, name := range services {
 		args = append(args, s.container(name))
@@ -173,13 +217,13 @@ func (s *Stack) control(ctx context.Context, command string, services ...string)
 	return err
 }
 
-// awaitSession waits until gateway i, which was just started, is ready, and returns
+// AwaitSession waits until gateway i, which was just started, is ready, and returns
 // the ID of its new session. seen has the IDs of earlier ones.
-func (s *Stack) awaitSession(ctx context.Context, i int, seen map[string]bool) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+func (s *Stack) AwaitSession(ctx context.Context, i int, seen map[string]bool) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, StartTimeout)
 	defer cancel()
-	for s.once(ctx, http.MethodGet, s.admins[i]+"/readyz", nil) != nil {
-		if err := sleep(ctx, 50*time.Millisecond); err != nil {
+	for s.once(ctx, http.MethodGet, s.Admins[i]+"/readyz", nil) != nil {
+		if err := Sleep(ctx, 50*time.Millisecond); err != nil {
 			return "", fmt.Errorf("gateway%d did not get ready: %w", i+1, err)
 		}
 	}
@@ -201,19 +245,70 @@ func (s *Stack) awaitSession(ctx context.Context, i int, seen map[string]bool) (
 		if id != "" {
 			return id, nil
 		}
-		if err := sleep(ctx, 100*time.Millisecond); err != nil {
+		if err := Sleep(ctx, 100*time.Millisecond); err != nil {
 			return "", fmt.Errorf("gateway%d did not log its session: %w", i+1, err)
 		}
 	}
 }
 
-// get fetches a URL and decodes the JSON answer into out, if out is not nil.
-func (s *Stack) get(ctx context.Context, url string, out any) error {
-	return s.call(ctx, http.MethodGet, url, out)
+// Connect opens a connection to the stack's Postgres.
+func (s *Stack) Connect(ctx context.Context) (*pgx.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, CallTimeout)
+	defer cancel()
+	db, err := pgx.Connect(ctx, s.database)
+	if err != nil {
+		return nil, fmt.Errorf("connect to Postgres: %w", err)
+	}
+	return db, nil
 }
 
-// call tries a request until it works. It must be one that is safe to repeat.
-func (s *Stack) call(ctx context.Context, method, url string, out any) error {
+// Customer is a customer that a runner made.
+type Customer struct {
+	ID  string
+	Key string
+}
+
+// CreateCustomers makes one customer for each of the monthly limits. The per-minute
+// limit is far away.
+func (s *Stack) CreateCustomers(ctx context.Context, limits []int64) ([]Customer, error) {
+	db, err := s.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close(context.WithoutCancel(ctx)) }()
+	st, err := store.Open(s.database, CallTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+
+	var customers []Customer
+	for i, limit := range limits {
+		plan := fmt.Sprintf("test-%d", limit)
+		if _, err := db.Exec(ctx, `INSERT INTO plans (id, per_minute, per_month) VALUES ($1, $2, $3)
+			ON CONFLICT DO NOTHING`, plan, perMinute, limit); err != nil {
+			return nil, fmt.Errorf("create plan: %w", err)
+		}
+		c, err := st.CreateCustomer(ctx, fmt.Sprintf("test %d", i+1), plan)
+		if err != nil {
+			return nil, err
+		}
+		key, hash := apikey.Generate()
+		if _, err := st.CreateKey(ctx, c.ID, hash); err != nil {
+			return nil, err
+		}
+		customers = append(customers, Customer{ID: c.ID, Key: key})
+	}
+	return customers, nil
+}
+
+// Get fetches a URL and decodes the JSON answer into out, if out is not nil.
+func (s *Stack) Get(ctx context.Context, url string, out any) error {
+	return s.Call(ctx, http.MethodGet, url, out)
+}
+
+// Call tries a request until it works. It must be one that is safe to repeat.
+func (s *Stack) Call(ctx context.Context, method, url string, out any) error {
 	var err error
 	for range callTries {
 		if err = s.once(ctx, method, url, out); err == nil || ctx.Err() != nil {
@@ -244,7 +339,8 @@ func (s *Stack) once(ctx context.Context, method, url string, out any) error {
 	return nil
 }
 
-func sleep(ctx context.Context, d time.Duration) error {
+// Sleep waits for d, or until ctx ends.
+func Sleep(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {

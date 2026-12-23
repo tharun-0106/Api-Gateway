@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"api-gateway/internal/stack"
 )
 
 const ms = time.Millisecond
@@ -52,7 +54,7 @@ func (o *Observed) pause(target string, from, d time.Duration) {
 // restartRedis ends the current stream with n requests leased.
 func (o *Observed) restartRedis(at time.Duration, n int64) {
 	o.Redis[len(o.Redis)-1].End.Leases["lease:{acme}:Z"] = Lease{Granted: n + 1, Reported: 1}
-	o.Events = append(o.Events, Event{Fault{Kill, Redis, at, time.Second}, Span{at, at + 100*ms}, Span{at + time.Second, at + 1100*ms}})
+	o.Events = append(o.Events, Event{Fault{Kill, stack.Redis, at, time.Second}, Span{at, at + 100*ms}, Span{at + time.Second, at + 1100*ms}})
 	o.Redis = append(o.Redis, &Replayed{End: newState(), Leases: map[string]*LeaseHistory{}})
 }
 
@@ -85,9 +87,9 @@ func TestChecks(t *testing.T) {
 		}, nil},
 		{"billed for a failed request without a pause", func(o *Observed) { o.lose(30); o.Requests[30].Status = 502 }, map[Check]int{CheckBilling: 1}},
 		// Postgres was away from 15 s, so the last good write was after 13.5 s.
-		{"killed with Postgres away", func(o *Observed) { o.kill(); o.pause(Postgres, 15*time.Second, 4*time.Second); o.record(134) }, nil},
-		{"the same, past the bound", func(o *Observed) { o.kill(); o.pause(Postgres, 15*time.Second, 4*time.Second); o.record(133) }, map[Check]int{CheckBilling: 1}},
-		{"an old Postgres pause explains nothing", func(o *Observed) { o.kill(); o.pause(Postgres, 8*time.Second, 4*time.Second); o.record(150) }, map[Check]int{CheckBilling: 1}},
+		{"killed with Postgres away", func(o *Observed) { o.kill(); o.pause(stack.Postgres, 15*time.Second, 4*time.Second); o.record(134) }, nil},
+		{"the same, past the bound", func(o *Observed) { o.kill(); o.pause(stack.Postgres, 15*time.Second, 4*time.Second); o.record(133) }, map[Check]int{CheckBilling: 1}},
+		{"an old Postgres pause explains nothing", func(o *Observed) { o.kill(); o.pause(stack.Postgres, 8*time.Second, 4*time.Second); o.record(150) }, map[Check]int{CheckBilling: 1}},
 
 		{"exactly at the limit", func(o *Observed) { o.Customers[0].Limit = 199 }, nil},
 		{"over the limit", func(o *Observed) { o.Customers[0].Limit = 198 }, map[Check]int{CheckOverLimit: 1}},
@@ -124,7 +126,7 @@ func TestChecks(t *testing.T) {
 		}, map[Check]int{CheckStaleLease: 8}},
 
 		{"served while no lease could be valid", func(o *Observed) {
-			o.pause(Redis, 3*time.Second, 12*time.Second) // so nothing after 11.1 s, up to 15 s
+			o.pause(stack.Redis, 3*time.Second, 12*time.Second) // so nothing after 11.1 s, up to 15 s
 			for i := range 112 {
 				o.lose(i + 40) // sent from 4.1 s to 15.2 s, but for the ones below
 			}
@@ -133,7 +135,7 @@ func TestChecks(t *testing.T) {
 			}
 			o.record(199 - 112 + 3)
 		}, map[Check]int{CheckStaleLease: 2}},
-		{"the same in simple mode", func(o *Observed) { o.Mode = "simple"; o.pause(Redis, 3*time.Second, 12*time.Second) }, nil},
+		{"the same in simple mode", func(o *Observed) { o.Mode = "simple"; o.pause(stack.Redis, 3*time.Second, 12*time.Second) }, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o := observed()

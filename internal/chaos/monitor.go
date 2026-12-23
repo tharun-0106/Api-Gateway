@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"api-gateway/internal/stack"
 )
 
 // snapshotScript returns every quota and lease hash. MONITOR shows it in its place
@@ -52,7 +54,7 @@ func (m *monitor) run(ctx context.Context, ready chan<- struct{}) {
 				ready = nil
 			}
 		})
-		_ = sleep(ctx, 5*time.Millisecond) // Redis is down; try again
+		_ = stack.Sleep(ctx, 5*time.Millisecond) // Redis is down; try again
 	}
 }
 
@@ -120,7 +122,7 @@ func (m *monitor) snapshots(ctx context.Context, s *Stream, ended <-chan struct{
 			case <-ended:
 				return
 			default:
-				_ = sleep(ctx, 5*time.Millisecond)
+				_ = stack.Sleep(ctx, 5*time.Millisecond)
 				continue
 			}
 		}

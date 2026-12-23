@@ -1,12 +1,11 @@
 package chaos
 
 import (
-	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"strings"
 	"time"
+
+	"api-gateway/internal/stack"
 )
 
 // Caught is how the checks did on a broken gateway.
@@ -53,36 +52,14 @@ func (r *Report) Failed() bool {
 	return false
 }
 
-const (
-	sectionBegin = "<!-- crash tests: written by make chaos, do not edit -->"
-	sectionEnd   = "<!-- end of crash tests -->"
-)
+// section is where the results file has the crash tests.
+var section = stack.Section{
+	Begin: "<!-- crash tests: written by make chaos, do not edit -->",
+	End:   "<!-- end of crash tests -->",
+}
 
 // WriteFile replaces the crash test section of the results file, or adds it.
-func (r *Report) WriteFile(path string) error {
-	old, err := os.ReadFile(path) //nolint:gosec // the path is a command-line flag
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("read results: %w", err)
-	}
-	if err := os.WriteFile(path, []byte(replaceSection(string(old), r.Markdown())), 0o644); err != nil { //nolint:gosec // meant to be read by everyone
-		return fmt.Errorf("write results: %w", err)
-	}
-	return nil
-}
-
-func replaceSection(file, section string) string {
-	section = sectionBegin + "\n" + section + sectionEnd
-	before, rest, ok := strings.Cut(file, sectionBegin)
-	_, after, ok2 := strings.Cut(rest, sectionEnd)
-	switch {
-	case ok && ok2:
-		return before + section + after
-	case strings.TrimSpace(file) == "":
-		return "# Results\n\n" + section + "\n"
-	default:
-		return strings.TrimRight(file, "\n") + "\n\n" + section + "\n"
-	}
-}
+func (r *Report) WriteFile(path string) error { return section.WriteFile(path, r.Markdown()) }
 
 // Markdown returns the section's text.
 func (r *Report) Markdown() string {

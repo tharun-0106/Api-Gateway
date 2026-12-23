@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"api-gateway/internal/stack"
 )
 
 func TestScheduleDependsOnlyOnTheSeed(t *testing.T) {
@@ -35,7 +37,7 @@ func TestScheduleRules(t *testing.T) {
 				switch {
 				case f.For == longPause:
 					sleeper, longPauseAt = f.Target, f.At
-				case f.Target == Redis:
+				case f.Target == stack.Redis:
 					redisBack = max(redisBack, f.At+f.For)
 				case isGateway && f.Target == sleeper:
 					t.Fatalf("%s %d: %v hits the gateway that was paused", kind, seed, f)
@@ -43,7 +45,7 @@ func TestScheduleRules(t *testing.T) {
 					t.Fatalf("%s %d: %v in a clean run", kind, seed, f)
 				}
 			}
-			if kind == Crash && (sleeper == Redis) != (seed%2 == 1) {
+			if kind == Crash && (sleeper == stack.Redis) != (seed%2 == 1) {
 				t.Fatalf("crash %d: the long pause hits %s", seed, sleeper)
 			}
 			if kind == Crash && (sleeper == "" || longPauseAt < redisBack+recovery) {

@@ -1,5 +1,5 @@
-# Added to docker-compose.yml by `make chaos`, for a stack of its own that is
-# thrown away afterwards. The runner builds the images and sets the variables.
+# Added to docker-compose.yml by the crash tests and benchmarks, for a stack of
+# their own that is thrown away afterwards. The runner builds the images and sets the variables.
 #
 # Nothing restarts by itself: the runner decides when a killed service returns.
 # Gateways use the defaults from .env.example, not the local .env.
@@ -12,20 +12,23 @@ x-healthcheck: &healthcheck
   interval: 10m
 
 x-gateway: &gateway
-  image: ${CHAOS_GATEWAY_IMAGE:?set by the crash test runner}
+  image: ${STACK_GATEWAY_IMAGE:?set by the runner}
   restart: "no"
   healthcheck: *healthcheck
   env_file: !override [.env.example]
   environment:
-    ADMIN_TOKEN: ${CHAOS_ADMIN_TOKEN:?set by the crash test runner}
-    QUOTA_MODE: ${CHAOS_QUOTA_MODE:?set by the crash test runner}
+    ADMIN_TOKEN: ${STACK_ADMIN_TOKEN:?set by the runner}
+    QUOTA_MODE: ${STACK_QUOTA_MODE:?set by the runner}
+    # Empty means the default.
+    BATCH_SIZE: ${STACK_BATCH_SIZE:-}
+    REPORT_INTERVAL: ${STACK_REPORT_INTERVAL:-}
   # The runner reads each gateway's session ID from its log.
   logging:
     driver: json-file
     options: { max-size: 20m, max-file: "2" }
 
 x-backend: &backend
-  image: api-gateway-chaos/backend
+  image: api-gateway-test/backend
   healthcheck: *healthcheck
 
 services:
@@ -35,7 +38,7 @@ services:
   postgres:
     healthcheck: *healthcheck
   migrate:
-    image: api-gateway-chaos/migrate
+    image: api-gateway-test/migrate
     env_file: !override [.env.example]
   backend1: *backend
   backend2: *backend

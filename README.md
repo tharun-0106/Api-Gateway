@@ -427,4 +427,5 @@ internal/config        settings from environment variables
 internal/probe         self health check for distroless containers
 internal/demobackend   demo backend
 internal/chaos         crash tests: faults, load, checks, results
+internal/stack         throwaway Compose stacks for tests, and gateways built with changed source
 ```
