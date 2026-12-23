@@ -22,8 +22,12 @@ import (
 
 const (
 	clients = 96 // busy ones, for all gateways together
-	// customers is how many share the traffic, unless a setup says otherwise.
-	customers = 30
+	// customers is how many share the traffic, unless a setup has manyCustomers.
+	customers     = 30
+	manyCustomers = 1000
+	// manyWarmUp is the warm-up for so many. The first request of each customer costs
+	// extra Redis calls, and with little traffic it takes a while until all have come.
+	manyWarmUp = 15 * time.Second
 	// plenty is a monthly limit that no benchmark reaches.
 	plenty = 1_000_000_000
 	// billedWithin is how long the last usage may take to reach Postgres.
@@ -53,6 +57,7 @@ type setup struct {
 	name     string
 	settings stack.Settings
 	loads    []Kind
+	many     bool // manyCustomers share the traffic
 }
 
 // Tools are the images that the benchmark needs beside those of the stack.
@@ -135,7 +140,7 @@ func (r *runner) start(ctx context.Context) error {
 		return err
 	}
 	r.stack = s
-	r.made, err = s.CreateCustomers(ctx, slices.Repeat([]int64{plenty}, customers))
+	r.made, err = s.CreateCustomers(ctx, slices.Repeat([]int64{plenty}, manyCustomers))
 	return err
 }
 
@@ -225,7 +230,12 @@ func options(s setup, kind Kind, seed uint64, cfg Config, made []stack.Customer)
 		Seed: seed, WarmUp: cfg.WarmUp, Measure: cfg.Measure,
 		Redis: "redis:6379", GatewayRedis: s.settings.RedisHost() + ":6379",
 	}
-	for _, c := range made[:customers] {
+	sharing := customers
+	if s.many {
+		sharing = manyCustomers
+		opts.WarmUp = max(opts.WarmUp, manyWarmUp)
+	}
+	for _, c := range made[:sharing] {
 		opts.Keys = append(opts.Keys, c.Key)
 	}
 	for i := range stack.Gateways {

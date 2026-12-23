@@ -161,4 +161,7 @@ func TestOptions(t *testing.T) {
 	if fixed.Rate != 700 || fixed.Clients != 0 || fixed.Redis != "redis:6379" || fixed.GatewayRedis != "delay:6379" {
 		t.Errorf("fixed: %+v", fixed)
 	}
+	if many := options(setup{many: true}, Fixed, 3, cfg, made); len(many.Keys) != manyCustomers || many.WarmUp != manyWarmUp {
+		t.Errorf("%d customers after %s, want %d after %s", len(many.Keys), many.WarmUp, manyCustomers, manyWarmUp)
+	}
 }

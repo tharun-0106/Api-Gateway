@@ -43,6 +43,9 @@ var setups = []setup{
 	{name: "size 200, far", settings: stack.Settings{Mode: "batch", BatchSize: 200, RedisDelay: far}, loads: onlyFixed},
 	{name: "every 0.2 s, far", settings: stack.Settings{Mode: "batch", ReportInterval: 200 * time.Millisecond, RedisDelay: far}, loads: onlyFixed},
 	{name: "every 5 s, far", settings: stack.Settings{Mode: "batch", ReportInterval: 5 * time.Second, RedisDelay: far}, loads: onlyFixed},
+
+	{name: "simple, many", settings: stack.Settings{Mode: "simple"}, loads: onlyFixed, many: true},
+	{name: "batch, many", settings: stack.Settings{Mode: "batch"}, loads: onlyFixed, many: true},
 }
 
 // The batch settings that are compared. Each differs from the default in one thing.
@@ -89,5 +92,18 @@ var tables = []table{
 		about: "**Added delay:** 2 ms, as above.",
 		rows:  farAway(batchLabels),
 		cols:  []column{p50, p99, calls},
+	},
+	{
+		title: "Many quiet customers",
+		about: "The same traffic from more customers, so that each of them sends less. Every gateway holds a\n" +
+			"lease for each active customer and reports it every second, whether or not it was used. With\n" +
+			"1000 customers the warm-up is at least 15 s, because a customer's first request costs more.",
+		rows: []row{
+			{"simple, 30 customers", "simple"},
+			{"batch, 30 customers", "batch"},
+			{"simple, 1000 customers", "simple, many"},
+			{"batch, 1000 customers", "batch, many"},
+		},
+		cols: []column{p50, p99, calls},
 	},
 }
