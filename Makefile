@@ -57,5 +57,13 @@ OUT ?= docs/RESULTS.md
 chaos: ## Crash tests on stacks of their own; writes docs/RESULTS.md
 	go run ./cmd/chaos -runs $(RUNS) -seed $(SEED) -stacks $(STACKS) -out "$(OUT)"
 
-bench: ## Not built yet
-	@echo "make $@: not implemented yet" >&2; exit 1
+# Repeats of every measurement, requests per second for the loads at a fixed rate, and
+# how long each load warms up and is measured. Then crash runs for each batch setting.
+REPEATS ?= 5
+RATE ?= 1300
+WARM_UP ?= 3s
+MEASURE ?= 10s
+CRASH_RUNS ?= 10
+
+bench: ## Compare the quota modes and batch settings; writes docs/RESULTS.md
+	go run ./cmd/bench -repeats $(REPEATS) -rate $(RATE) -warm-up $(WARM_UP) -measure $(MEASURE) -crash-runs $(CRASH_RUNS) -out "$(OUT)"

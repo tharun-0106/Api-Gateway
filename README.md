@@ -11,7 +11,7 @@ billing stay when gateways and Redis crash.
 > and per-minute limits shared by three gateways, usage recorded in Postgres, and
 > Prometheus metrics. Quota is checked either with one Redis script per request or from
 > batches held in memory. Crash tests measure how far quotas and billing are off when
-> things fail. The benchmarks are not built yet.
+> things fail, and benchmarks compare the two quota modes.
 
 ## Requirements
 
@@ -28,6 +28,7 @@ make up     # create .env if missing, then start Redis, Postgres, 3 backends, 3 
 make test   # all tests, with the race detector
 make lint   # go vet and golangci-lint (installed into ./bin on first use)
 make chaos RUNS=1 OUT=   # a short crash test; see below
+make bench  # the full benchmark, a little over an hour; see below
 make down   # stop everything; Postgres data is kept in a volume
 ```
 
@@ -114,7 +115,8 @@ could then run twice. Two details make that hold:
   request, nothing is ever reused, so that retry cannot happen. The test
   `TestDefaultTransportWouldRetry` shows a default transport delivering one `GET`
   twice; `TestBrokenConnectionIs502AndNotRetried` shows this gateway delivering it once.
-  The cost is one TCP connection per request; the benchmark will measure it.
+  The cost is one TCP connection per request, and a DNS lookup if the backend is given by
+  name. It is the largest cost found in the [benchmarks](#benchmarks).
 
 ### API keys
 
@@ -356,6 +358,60 @@ How it knows:
 - **Runs that break off.** If Docker stalls and the runner cannot finish a run, it does that
   run once more and says so in the results. A failed check is never repeated.
 
+## Benchmarks
+
+`make bench` compares the quota modes and batch settings on a stack of its own, and writes
+[docs/RESULTS.md](docs/RESULTS.md). It takes a little over an hour. Stop the stack from
+`make up` first, and leave the machine alone: anything else that runs changes the numbers.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `REPEATS` | `5` | Measurements of each setup |
+| `RATE` | `1300` | Requests/s for the loads at a fixed rate |
+| `WARM_UP` | `3s` | Load before each measurement |
+| `MEASURE` | `10s` | Length of each measurement |
+| `CRASH_RUNS` | `10` | Crash runs with each batch setting. 0 leaves them out |
+| `OUT` | `docs/RESULTS.md` | Results file. Empty only prints |
+
+Results of `make bench REPEATS=5 RATE=1300 WARM_UP=3s MEASURE=10s CRASH_RUNS=10`, on one laptop,
+from [docs/RESULTS.md](docs/RESULTS.md). Each number is a median of 5; the ranges are there.
+
+| | Simple | Batch |
+| --- | ---: | ---: |
+| Most requests/s | 3,313 | 3,739 |
+| p50 / p99 at 1,300 requests/s | 2.86 / 9.57 ms | 2.32 / 7.72 ms |
+| Most requests/s, Redis 2 ms further away | 2,837 | 3,728 |
+| p50 / p99, Redis 2 ms further away | 6.02 / 14.37 ms | 2.39 / 12.74 ms |
+| Redis calls per request, 30 customers | 1.000 | 0.111 |
+| Redis calls per request, 1,000 customers | 1.000 | 2.218 |
+| Redis CPU time per request, busy | 96.1 µs | 14.5 µs |
+
+- **Batch mode helps most when Redis is further away.** With Redis on the same machine the gain
+  is small. The added 2 ms is simulated, by a proxy that holds back Redis's replies.
+- **Batch mode is worse for many quiet customers.** Every gateway reports every lease each
+  second, so 1,000 customers who share the same traffic cause more than twice the Redis calls
+  of simple mode, and p99 was higher too (23.74 against 15.45 ms).
+- **Batch mode is not clearly better at p99** with 30 customers: the ranges of the two modes
+  overlap, with and without the added delay.
+- **Larger batches and rarer reports save Redis calls, but hardly any latency** while Redis is
+  close. Batches of 200 needed 0.082 calls per request, and batches of 10 needed 0.265.
+- **Batch settings did not visibly change the billing error after crashes.** It was 1.372% to
+  1.820% with no order to it. That error comes from the time between writes to Postgres. In
+  total customers got more over their limits in batch mode: 29 to 57 requests per run (medians),
+  against 16 in simple mode. Ten runs each are too few to rank the batch settings.
+- **New connections to backends cost more than quota checks.** In simple mode, keep-alives would
+  raise the most requests/s from 3,313 to 5,826, but Go could then send a request twice. Giving
+  backends by IP address, which saves the DNS lookup, lowered p50 from 2.86 to 2.01 ms.
+
+How it is kept fair:
+
+- The setups take turns, each time with new gateways and an empty Redis. Each gateway may run Go
+  code on one CPU at a time.
+- The load generator is a container beside the gateways. At a fixed rate, latency counts from
+  when a request was due, so waiting behind a stall is not hidden.
+- Every measurement also checks that all requests got `200`, reached a backend exactly once and
+  were billed exactly. Otherwise the benchmark fails.
+
 ## Configuration
 
 The gateway reads environment variables and checks all of them at startup. It
@@ -393,7 +449,10 @@ reports every bad value at once and exits. Error messages never include secrets.
 - When Redis does not answer at all, each request waits up to 500 ms (`REDIS_TIMEOUT`)
   before it is refused or allowed.
 - One Redis and one Postgres, with no failover.
-- One connection per backend request, because keep-alives are off (see above).
+- One connection per backend request, because keep-alives are off (see above). If backends are
+  given by name, each request also needs a DNS lookup.
+- In batch mode the number of Redis calls grows with the number of active customers, so with
+  many quiet customers it is higher than in simple mode.
 - A request on a connection the backend had already accepted when it died gets `502`:
   it may have arrived, so it is not retried.
 - Each gateway balances on its own view of in-flight requests; gateways do not share it.
@@ -410,6 +469,7 @@ reports every bad value at once and exits. Error messages never include secrets.
 cmd/gateway            gateway entry point
 cmd/backend            demo backend entry point
 cmd/migrate            applies database migrations, then exits
+cmd/bench              runs the benchmarks
 cmd/chaos              runs the crash tests
 internal/gateway       wires the parts together; client and admin servers, shutdown
 internal/auth          API key check and its cache
@@ -426,5 +486,7 @@ internal/clock         clock interface with real and fake versions, so tests nev
 internal/config        settings from environment variables
 internal/probe         self health check for distroless containers
 internal/demobackend   demo backend
+internal/bench         benchmarks: what is compared, checks, tables
 internal/chaos         crash tests: faults, load, checks, results
+internal/stack         throwaway Compose stacks for tests, and gateways built with changed source
 ```

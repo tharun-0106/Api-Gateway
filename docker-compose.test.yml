@@ -1,0 +1,65 @@
+# Added to docker-compose.yml by the crash tests and benchmarks, for a stack of
+# their own that is thrown away afterwards. The runner builds the images and sets the variables.
+#
+# Nothing restarts by itself: the runner decides when a killed service returns.
+# Gateways use the defaults from .env.example, not the local .env.
+
+# Each check starts a process in the container. Often while a stack starts, then
+# hardly ever, so that they do not take CPU time from the runs.
+x-healthcheck: &healthcheck
+  start_period: 60s
+  start_interval: 500ms
+  interval: 10m
+
+x-gateway: &gateway
+  image: ${STACK_GATEWAY_IMAGE:?set by the runner}
+  restart: "no"
+  healthcheck: *healthcheck
+  env_file: !override [.env.example]
+  environment:
+    ADMIN_TOKEN: ${STACK_ADMIN_TOKEN:?set by the runner}
+    QUOTA_MODE: ${STACK_QUOTA_MODE:?set by the runner}
+    # Empty means the default.
+    BATCH_SIZE: ${STACK_BATCH_SIZE:-}
+    REPORT_INTERVAL: ${STACK_REPORT_INTERVAL:-}
+    REDIS_URL: ${STACK_REDIS_URL:-redis://redis:6379/0}
+    GOMAXPROCS: ${STACK_GATEWAY_PROCS:-}
+    BACKENDS: ${STACK_BACKENDS:-http://backend1:8081,http://backend2:8081,http://backend3:8081}
+  # The crash tests read each gateway's session ID from its log.
+  logging:
+    driver: ${STACK_LOG_DRIVER:-json-file}
+    options: { max-size: 20m, max-file: "2" }
+
+x-backend: &backend
+  image: api-gateway-test/backend
+  healthcheck: *healthcheck
+
+services:
+  redis:
+    restart: "no"
+    healthcheck: *healthcheck
+  postgres:
+    healthcheck: *healthcheck
+  migrate:
+    image: api-gateway-test/migrate
+    env_file: !override [.env.example]
+  backend1: *backend
+  backend2: *backend
+  backend3: *backend
+  gateway1: *gateway
+  gateway2: *gateway
+  gateway3: *gateway
+
+  # Beside the gateways, so that Docker's port forwarding is not measured.
+  loadgen:
+    image: api-gateway-test/loadgen
+    profiles: [bench]
+
+  # Holds back Redis's replies, as if it were further away.
+  delay:
+    image: api-gateway-test/delay
+    profiles: [bench]
+    environment:
+      LISTEN_ADDR: ":6379"
+      TARGET: redis:6379
+      DELAY: ${STACK_REDIS_DELAY:-0s}

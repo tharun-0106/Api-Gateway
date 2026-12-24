@@ -2,23 +2,24 @@ package chaos
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 
-	"api-gateway/internal/apikey"
 	"api-gateway/internal/demobackend"
 	"api-gateway/internal/quota"
-	"api-gateway/internal/store"
+	"api-gateway/internal/stack"
 )
 
 const (
-	callTimeout = 5 * time.Second
 	// cleanTail is how long traffic goes on after the last fault of a clean run.
 	cleanTail = 3 * time.Second
 	// plenty is a limit that no run reaches.
@@ -48,7 +49,11 @@ func (r *Result) Failed() bool { return len(r.Violations.Count) > 0 }
 
 // run is the state of a run in progress.
 type run struct {
-	stack *Stack
+	// name is different for every run, even with the same seed. Docker can hold on to
+	// connections of one run and hand them to the gateways of the next, so whatever
+	// belongs to another run has to be recognised and ignored.
+	name  string
+	stack *stack.Stack
 	began time.Time
 
 	mu       sync.Mutex
@@ -60,13 +65,13 @@ type run struct {
 func (r *run) since() time.Duration { return time.Since(r.began) }
 
 // Run does one run. The gateways must be stopped, and are again afterwards.
-func (s *Stack) Run(ctx context.Context, kind Kind, seed uint64) (*Result, error) {
+func Run(ctx context.Context, s *stack.Stack, kind Kind, seed uint64) (*Result, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	res := &Result{Mode: s.mode, Kind: kind, Seed: seed, Faults: Schedule(kind, seed)}
-	r := &run{stack: s, began: time.Now(), seen: map[string]bool{}}
+	res := &Result{Mode: s.Settings.Mode, Kind: kind, Seed: seed, Faults: Schedule(kind, seed)}
+	r := &run{name: rand.Text()[:8], stack: s, began: time.Now(), seen: map[string]bool{}}
 
-	rdb, err := quota.Open("redis://"+s.redis+"/0", callTimeout)
+	rdb, err := quota.Open("redis://"+s.Redis+"/0", stack.CallTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -74,8 +79,8 @@ func (s *Stack) Run(ctx context.Context, kind Kind, seed uint64) (*Result, error
 	if err := rdb.FlushAll(ctx).Err(); err != nil {
 		return nil, fmt.Errorf("empty Redis: %w", err)
 	}
-	for _, b := range s.backends {
-		if err := s.call(ctx, "DELETE", b+"/received", nil); err != nil {
+	for _, b := range s.Backends {
+		if err := s.Call(ctx, "DELETE", b+"/received", nil); err != nil {
 			return nil, err
 		}
 	}
@@ -85,12 +90,12 @@ func (s *Stack) Run(ctx context.Context, kind Kind, seed uint64) (*Result, error
 			loadTime = max(loadTime, f.At+f.For+cleanTail)
 		}
 	}
-	customers, keys, err := s.createCustomers(ctx, seed, loadTime)
+	customers, keys, err := createCustomers(ctx, s, seed, loadTime)
 	if err != nil {
 		return nil, err
 	}
 
-	mon := &monitor{addr: s.redis, rdb: rdb, since: r.since}
+	mon := &monitor{addr: s.Redis, rdb: rdb, since: r.since}
 	monCtx, stopMonitor := context.WithCancel(ctx)
 	defer stopMonitor()
 	ready, monitorDone := make(chan struct{}), make(chan struct{})
@@ -100,7 +105,7 @@ func (s *Stack) Run(ctx context.Context, kind Kind, seed uint64) (*Result, error
 	}()
 	select {
 	case <-ready:
-	case <-time.After(startTimeout):
+	case <-time.After(stack.StartTimeout):
 		return nil, errors.New("cannot watch Redis")
 	}
 
@@ -110,16 +115,16 @@ func (s *Stack) Run(ctx context.Context, kind Kind, seed uint64) (*Result, error
 	loadBegan := r.since()
 	loadCtx, stopLoad := context.WithCancel(ctx)
 	defer stopLoad()
-	l := &load{urls: s.clients[:], keys: keys, shares: shares, seed: seed, since: r.since}
+	l := &load{name: r.name, urls: s.Clients[:], keys: keys, shares: shares, seed: seed, since: r.since}
 	requests := make(chan []Request, 1)
 	go func() { requests <- l.run(loadCtx) }()
 
 	faultErr := r.breakThings(ctx, loadBegan, res.Faults)
-	if err := sleep(ctx, loadBegan+loadTime-r.since()); err != nil {
+	if err := stack.Sleep(ctx, loadBegan+loadTime-r.since()); err != nil {
 		return nil, err
 	}
 	stopLoad()
-	o := Observed{Mode: s.mode, Customers: customers, LoadEnded: r.since()}
+	o := Observed{Mode: s.Settings.Mode, Customers: customers, LoadEnded: r.since()}
 	o.Requests = <-requests
 	if err := errors.Join(faultErr, r.stopAll(ctx)); err != nil {
 		return nil, err
@@ -140,17 +145,25 @@ func (s *Stack) Run(ctx context.Context, kind Kind, seed uint64) (*Result, error
 	}
 	restarts := 0
 	for _, f := range res.Faults {
-		if f.Target == Redis && f.Action == Kill {
+		if f.Target == stack.Redis && f.Action == Kill {
 			restarts++
 		}
 	}
 	if len(o.Redis) != restarts+1 {
 		return nil, fmt.Errorf("watched Redis %d times, but it started %d times", len(o.Redis), restarts+1)
 	}
-	if o.Delivered, err = s.delivered(ctx); err != nil {
+	o.HandledBy = map[string]string{}
+	for i := range stack.Gateways {
+		handled, err := s.Handled(ctx, i)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(o.HandledBy, handled)
+	}
+	if o.Delivered, err = r.delivered(ctx); err != nil {
 		return nil, err
 	}
-	if o.Recorded, err = s.recorded(ctx, customers); err != nil {
+	if o.Recorded, err = recorded(ctx, s, customers); err != nil {
 		return nil, err
 	}
 	o.Sessions, o.Events = r.sessions, r.events
@@ -161,65 +174,38 @@ func (s *Stack) Run(ctx context.Context, kind Kind, seed uint64) (*Result, error
 
 // createCustomers makes a customer for each of the shares. Those in the middle run
 // out of quota after part of the traffic they will send.
-func (s *Stack) createCustomers(ctx context.Context, seed uint64, loadTime time.Duration) ([]Customer, []string, error) {
-	db, err := s.connect(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() { _ = db.Close(context.WithoutCancel(ctx)) }()
-	st, err := store.Open(s.database, callTimeout)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer st.Close()
-
+func createCustomers(ctx context.Context, s *stack.Stack, seed uint64, loadTime time.Duration) ([]Customer, []string, error) {
 	total := 0
 	for _, n := range shares {
 		total += n
 	}
-	var customers []Customer
-	var keys []string
+	var limits []int64
 	for i, share := range shares {
 		limit := int64(plenty)
 		if i > 0 && i < len(shares)-1 {
-			demand := loadTime.Seconds() * perGateway * Gateways * float64(share) / float64(total)
+			demand := loadTime.Seconds() * perGateway * stack.Gateways * float64(share) / float64(total)
 			// Early, in the middle and late, and a little different for every seed.
 			limit = int64(demand * (0.15*float64(i) + float64(seed%10)*0.01))
 		}
-		plan := fmt.Sprintf("chaos-%d", limit)
-		// The per-minute limit is far away: these runs are about the monthly quota.
-		if _, err := db.Exec(ctx, `INSERT INTO plans (id, per_minute, per_month) VALUES ($1, 1000000, $2)
-			ON CONFLICT DO NOTHING`, plan, limit); err != nil {
-			return nil, nil, fmt.Errorf("create plan: %w", err)
-		}
-		c, err := st.CreateCustomer(ctx, fmt.Sprintf("chaos %d", i+1), plan)
-		if err != nil {
-			return nil, nil, err
-		}
-		key, hash := apikey.Generate()
-		if _, err := st.CreateKey(ctx, c.ID, hash); err != nil {
-			return nil, nil, err
-		}
-		customers = append(customers, Customer{ID: c.ID, Limit: limit})
-		keys = append(keys, key)
+		limits = append(limits, limit)
+	}
+	made, err := s.CreateCustomers(ctx, limits)
+	if err != nil {
+		return nil, nil, err
+	}
+	var customers []Customer
+	var keys []string
+	for i, c := range made {
+		customers = append(customers, Customer{ID: c.ID, Limit: limits[i]})
+		keys = append(keys, c.Key)
 	}
 	return customers, keys, nil
-}
-
-func (s *Stack) connect(ctx context.Context) (*pgx.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, callTimeout)
-	defer cancel()
-	db, err := pgx.Connect(ctx, s.database)
-	if err != nil {
-		return nil, fmt.Errorf("connect to Postgres: %w", err)
-	}
-	return db, nil
 }
 
 // start starts gateway i and waits until it is ready.
 func (r *run) start(ctx context.Context, i int) error {
 	at := r.since()
-	if err := r.stack.control(ctx, "start", GatewayName(i)); err != nil {
+	if err := r.stack.Control(ctx, "start", stack.GatewayName(i)); err != nil {
 		return err
 	}
 	return r.await(ctx, i, at)
@@ -232,7 +218,7 @@ func (r *run) await(ctx context.Context, i int, started time.Duration) error {
 		seen[id] = true
 	}
 	r.mu.Unlock()
-	id, err := r.stack.awaitSession(ctx, i, seen)
+	id, err := r.stack.AwaitSession(ctx, i, seen)
 	if err != nil {
 		return err
 	}
@@ -245,9 +231,9 @@ func (r *run) await(ctx context.Context, i int, started time.Duration) error {
 
 // each calls fn for every gateway at the same time.
 func each(fn func(i int) error) error {
-	errs := make([]error, Gateways)
+	errs := make([]error, stack.Gateways)
 	var wg sync.WaitGroup
-	for i := range Gateways {
+	for i := range stack.Gateways {
 		wg.Go(func() { errs[i] = fn(i) })
 	}
 	wg.Wait()
@@ -288,7 +274,7 @@ func (r *run) stopAll(ctx context.Context) error {
 			return nil
 		}
 		from := r.since()
-		err := r.stack.control(ctx, "stop", GatewayName(i))
+		err := r.stack.Control(ctx, "stop", stack.GatewayName(i))
 		r.ended(i, false, Span{from, r.since()})
 		return err
 	})
@@ -304,7 +290,7 @@ func (r *run) breakThings(ctx context.Context, begin time.Duration, faults []Fau
 	var wg sync.WaitGroup
 	for i, f := range faults {
 		wg.Go(func() {
-			if errs[i] = sleep(ctx, begin+f.At-r.since()); errs[i] != nil {
+			if errs[i] = stack.Sleep(ctx, begin+f.At-r.since()); errs[i] != nil {
 				return
 			}
 			// If the one before took longer than planned, wait for it.
@@ -320,12 +306,12 @@ func (r *run) breakThings(ctx context.Context, begin time.Duration, faults []Fau
 func (r *run) apply(ctx context.Context, f Fault) error {
 	timed := func(command string) (Span, error) {
 		from := r.since()
-		err := r.stack.control(ctx, command, f.Target)
+		err := r.stack.Control(ctx, command, f.Target)
 		return Span{from, r.since()}, err
 	}
 	gateway := -1
-	for i := range Gateways {
-		if f.Target == GatewayName(i) {
+	for i := range stack.Gateways {
+		if f.Target == stack.GatewayName(i) {
 			gateway = i
 		}
 	}
@@ -339,7 +325,7 @@ func (r *run) apply(ctx context.Context, f Fault) error {
 		r.ended(gateway, f.Action == Kill, e.Applied)
 	}
 	if f.For > 0 {
-		if err := sleep(ctx, f.For); err != nil {
+		if err := stack.Sleep(ctx, f.For); err != nil {
 			return err
 		}
 		undo := "start"
@@ -362,14 +348,14 @@ func (r *run) apply(ctx context.Context, f Fault) error {
 	return nil
 }
 
-// leftOver waits until every lease in Redis has expired, reclaims them, and
+// leftOver waits until every lease of the customers has expired, reclaims them, and
 // returns how many are still there.
 func (r *run) leftOver(ctx context.Context, rdb *redis.Client, customers []Customer) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*leaseTime)
 	defer cancel()
-	leases, err := rdb.Keys(ctx, "lease:*").Result()
+	leases, err := leasesOf(ctx, rdb, customers)
 	if err != nil {
-		return 0, fmt.Errorf("list leases: %w", err)
+		return 0, err
 	}
 	var last int64 // when the last of them expires, on Redis's clock
 	for _, key := range leases {
@@ -387,42 +373,65 @@ func (r *run) leftOver(ctx context.Context, rdb *redis.Client, customers []Custo
 		if now.UnixMilli() > last {
 			break
 		}
-		if err := sleep(ctx, 100*time.Millisecond); err != nil {
+		if err := stack.Sleep(ctx, 100*time.Millisecond); err != nil {
 			return 0, fmt.Errorf("wait for leases to expire: %w", err)
 		}
 	}
 	for _, c := range customers {
-		if _, err := quota.Reclaim(ctx, rdb, c.ID, quota.PeriodAt(now), callTimeout); err != nil {
+		if _, err := quota.Reclaim(ctx, rdb, c.ID, quota.PeriodAt(now), stack.CallTimeout); err != nil {
 			return 0, err
 		}
 	}
-	if leases, err = rdb.Keys(ctx, "lease:*").Result(); err != nil {
-		return 0, fmt.Errorf("list leases: %w", err)
+	if leases, err = leasesOf(ctx, rdb, customers); err != nil {
+		return 0, err
 	}
 	return len(leases), nil
 }
 
-// delivered returns how often the backends received each request ID.
-func (s *Stack) delivered(ctx context.Context) (map[string]int, error) {
+// leasesOf lists the leases of the customers. A late request of an earlier run can
+// have made one for a customer that this run does not know.
+func leasesOf(ctx context.Context, rdb *redis.Client, customers []Customer) ([]string, error) {
+	keys, err := rdb.Keys(ctx, "lease:*").Result()
+	if err != nil {
+		return nil, fmt.Errorf("list leases: %w", err)
+	}
+	return ownLeases(keys, customers), nil
+}
+
+func ownLeases(keys []string, customers []Customer) []string {
+	return slices.DeleteFunc(keys, func(key string) bool {
+		return !slices.ContainsFunc(customers, func(c Customer) bool { return c.ID == customerOf(key) })
+	})
+}
+
+// delivered returns how often the backends received each request ID of this run.
+func (r *run) delivered(ctx context.Context) (map[string]int, error) {
 	all := map[string]int{}
-	for _, b := range s.backends {
+	for _, b := range r.stack.Backends {
 		var got demobackend.Received
-		if err := s.get(ctx, b+"/received", &got); err != nil {
+		if err := r.stack.Get(ctx, b+"/received", &got); err != nil {
 			return nil, err
 		}
 		if got.WithoutID > 0 {
 			return nil, fmt.Errorf("%s received %d requests without an ID", got.Backend, got.WithoutID)
 		}
-		for id, n := range got.Requests {
-			all[id] += n
-		}
+		r.addOwn(all, got.Requests)
 	}
 	return all, nil
 }
 
+// addOwn adds the counts of this run's requests to all.
+func (r *run) addOwn(all, received map[string]int) {
+	for id, n := range received {
+		if strings.HasPrefix(id, r.name+"-") {
+			all[id] += n
+		}
+	}
+}
+
 // recorded returns the usage record by session and customer.
-func (s *Stack) recorded(ctx context.Context, customers []Customer) (map[string]map[string]int64, error) {
-	db, err := s.connect(ctx)
+func recorded(ctx context.Context, s *stack.Stack, customers []Customer) (map[string]map[string]int64, error) {
+	db, err := s.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}

@@ -9,10 +9,9 @@ import (
 	"slices"
 	"strings"
 	"time"
-)
 
-// Gateways is how many gateways take traffic.
-const Gateways = 3
+	"api-gateway/internal/stack"
+)
 
 // The gateway settings that the bounds depend on; the defaults in .env.example.
 const (
@@ -42,15 +41,6 @@ const (
 	Stop  Action = "stop"  // SIGTERM, then wait until it has exited
 	Pause Action = "pause" // frozen: connections stay open but nothing answers
 )
-
-// The services that faults can hit, apart from the gateways.
-const (
-	Redis    = "redis"
-	Postgres = "postgres"
-)
-
-// GatewayName is the service name of gateway i, counted from 0.
-func GatewayName(i int) string { return fmt.Sprintf("gateway%d", i+1) }
 
 // Fault is one thing to break, and when to undo it.
 type Fault struct {
@@ -98,15 +88,15 @@ func Schedule(kind Kind, seed uint64) []Fault {
 		end = Stop
 	}
 	for range 2 {
-		add(end, GatewayName(r.IntN(Gateways)), time.Second, 3*time.Second)
+		add(end, stack.GatewayName(r.IntN(stack.Gateways)), time.Second, 3*time.Second)
 	}
-	add(Kill, Redis, 500*time.Millisecond, 3*time.Second)
-	add(Pause, Redis, time.Second, 3*time.Second)
+	add(Kill, stack.Redis, 500*time.Millisecond, 3*time.Second)
+	add(Pause, stack.Redis, time.Second, 3*time.Second)
 	// Longer than the gateways wait for a write (2 s), so that writes time out
 	// although Postgres carries them out once it wakes up.
-	add(Pause, Postgres, 3*time.Second, 4*time.Second)
+	add(Pause, stack.Postgres, 3*time.Second, 4*time.Second)
 	if kind == Clean {
-		add(Pause, Postgres, 3*time.Second, 4*time.Second)
+		add(Pause, stack.Postgres, 3*time.Second, 4*time.Second)
 	}
 	inOrder(faults)
 
@@ -120,15 +110,15 @@ func Schedule(kind Kind, seed uint64) []Fault {
 	if kind == Crash {
 		// Last, because the checks for it need Redis to keep its data and the
 		// gateway to survive. Another gateway dies at the end while it holds leases.
-		sleeper := r.IntN(Gateways)
-		target := GatewayName(sleeper)
+		sleeper := r.IntN(stack.Gateways)
+		target := stack.GatewayName(sleeper)
 		if seed%2 == 1 {
-			target = Redis
+			target = stack.Redis
 		}
 		start := between(26*time.Second, 27*time.Second)
 		faults = append(faults,
 			Fault{Pause, target, start, longPause},
-			Fault{Kill, GatewayName((sleeper + 1 + r.IntN(Gateways-1)) % Gateways), start + longPause + 3*time.Second, 0})
+			Fault{Kill, stack.GatewayName((sleeper + 1 + r.IntN(stack.Gateways-1)) % stack.Gateways), start + longPause + 3*time.Second, 0})
 	}
 	inOrder(faults)
 	return faults

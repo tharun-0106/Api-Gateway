@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"slices"
 	"time"
+
+	"api-gateway/internal/stack"
 )
 
 // Session is one life of a gateway process.
@@ -39,6 +41,7 @@ type Observed struct {
 	Mode      string // quota mode
 	Customers []Customer
 	Requests  []Request
+	HandledBy map[string]string           // session that logged each request ID
 	Delivered map[string]int              // times a backend received each request ID
 	Recorded  map[string]map[string]int64 // usage by source and customer ID
 	Sessions  []Session
@@ -58,6 +61,7 @@ type Judged struct {
 
 	Over      int64 // most requests over the limit that a customer got
 	OverBound int64 // the bound for that customer
+	OverAll   int64 // requests over the limit of all customers together
 	RanOut    int   // customers who were refused; without any, Over says nothing
 
 	StaleLease int64 // requests served from leases that were lost
@@ -127,6 +131,11 @@ func (o *Observed) split() ([][]Request, error) {
 			}
 			previousEnded = s.Ended.To
 		}
+		// The gateways' logs know better. Docker may also pass on a connection whose
+		// client has gone, and then nothing else shows that the later session had it.
+		if source := o.HandledBy[r.ID]; source != "" {
+			in = slices.IndexFunc(o.Sessions, func(s Session) bool { return s.Source == source })
+		}
 		if in < 0 {
 			return nil, fmt.Errorf("request %s went to gateway%d, which never ran", r.ID, r.Gateway+1)
 		}
@@ -142,7 +151,7 @@ func (o *Observed) lastSafe(t time.Duration) time.Duration {
 	for _, e := range o.Events {
 		// While Postgres is paused writes time out. The first one after that may
 		// have to wait for the timeout of the one before it.
-		if e.Target == Postgres && e.Applied.From < t && t < e.Undone.To+postgresTimeout+flushInterval+slack {
+		if e.Target == stack.Postgres && e.Applied.From < t && t < e.Undone.To+postgresTimeout+flushInterval+slack {
 			safe = min(safe, e.Applied.From-flushInterval-slack)
 		}
 	}
@@ -171,12 +180,13 @@ func (o *Observed) checkBilling(j *Judged, bySession [][]Request) [][]int64 {
 		alive := s.lastAlive(bySession[i])
 		safe := o.lastSafe(alive)
 		paused := slices.ContainsFunc(o.Events, func(e Event) bool {
-			return e.Action == Pause && e.Target == GatewayName(s.Gateway) && s.Started < e.Applied.From && e.Applied.From < s.Ended.From
+			return e.Action == Pause && e.Target == stack.GatewayName(s.Gateway) && s.Started < e.Applied.From && e.Applied.From < s.Ended.From
 		})
 		lost[i] = make([]int64, len(o.Customers))
 		for c, customer := range o.Customers {
 			var served, atRisk, undelivered int64
 			var sent []time.Duration // when each served request was sent
+			var odd []string         // requests that no backend received, for no known reason
 			for _, r := range bySession[i] {
 				if r.Customer != c {
 					continue
@@ -198,6 +208,12 @@ func (o *Observed) checkBilling(j *Judged, bySession [][]Request) [][]int64 {
 					// backend and using it, and the backend gave up meanwhile. As
 					// the request might have arrived, it counts.
 					undelivered++
+				case n == 0 && r.Status == 0 && o.HandledBy[r.ID] == s.Source:
+					// The client had gone. If that showed between opening the connection
+					// to the backend and using it, the request counts all the same.
+					undelivered++
+				case n == 0 && r.Status != http.StatusTooManyRequests && r.Status != http.StatusServiceUnavailable:
+					odd = append(odd, fmt.Sprintf("%s (status %d, sent at %s, done at %s)", r.ID, r.Status, r.Sent, r.Done))
 				}
 			}
 			recorded := o.Recorded[s.Source][customer.ID]
@@ -218,8 +234,8 @@ func (o *Observed) checkBilling(j *Judged, bySession [][]Request) [][]int64 {
 				if s.Killed {
 					how = "killed"
 				}
-				j.Violations.add(CheckBilling, "gateway%d (%s) served customer %d %d requests and recorded %d; %d may be missing and %d too many",
-					s.Gateway+1, how, c+1, served, recorded, atRisk, undelivered)
+				j.Violations.add(CheckBilling, "gateway%d (%s) served customer %d %d requests and recorded %d; %d may be missing and %d too many; not received by a backend: %v",
+					s.Gateway+1, how, c+1, served, recorded, atRisk, undelivered, odd)
 			}
 		}
 	}
@@ -235,7 +251,7 @@ func (o *Observed) checkBilling(j *Judged, bySession [][]Request) [][]int64 {
 func (o *Observed) checkLimits(j *Judged, bySession [][]Request, lost [][]int64) {
 	var restarts []Event
 	for _, e := range o.Events {
-		if e.Target == Redis && e.Action == Kill {
+		if e.Target == stack.Redis && e.Action == Kill {
 			restarts = append(restarts, e)
 		}
 	}
@@ -279,6 +295,7 @@ func (o *Observed) checkLimits(j *Judged, bySession [][]Request, lost [][]int64)
 		if over > bound {
 			j.Violations.add(CheckOverLimit, "customer %d was served %d of %d; at most %d more are explained", c+1, served, customer.Limit, bound)
 		}
+		j.OverAll += max(0, over)
 		if over = max(0, over); first || over > j.Over || over == j.Over && bound < j.OverBound {
 			j.Over, j.OverBound, first = over, bound, false
 		}
@@ -320,7 +337,7 @@ func (o *Observed) checkStaleLeases(j *Judged, bySession [][]Request) {
 		if e.Action != Pause || e.For <= leaseTime {
 			continue
 		}
-		if e.Target == Redis {
+		if e.Target == stack.Redis {
 			// The last renewal was sent before the pause took hold.
 			deadline := e.Applied.To + leaseTime - leaseMargin
 			served := 0
@@ -337,7 +354,7 @@ func (o *Observed) checkStaleLeases(j *Judged, bySession [][]Request) {
 			continue
 		}
 		for i, s := range o.Sessions {
-			if GatewayName(s.Gateway) != e.Target || s.Started > e.Applied.From || s.Ended.To < e.Undone.To {
+			if stack.GatewayName(s.Gateway) != e.Target || s.Started > e.Applied.From || s.Ended.To < e.Undone.To {
 				continue
 			}
 			for c, customer := range o.Customers {

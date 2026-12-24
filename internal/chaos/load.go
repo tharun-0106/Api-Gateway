@@ -35,6 +35,7 @@ type Request struct {
 // gateway that does not answer keeps its workers waiting, so there are requests
 // queued for it when it wakes up.
 type load struct {
+	name   string // starts every request ID
 	urls   []string
 	keys   []string // by customer
 	shares []int    // how much of the traffic each customer gets, relative to the others
@@ -79,7 +80,7 @@ func (l *load) run(ctx context.Context) []Request {
 				r := rand.New(rand.NewPCG(l.seed, uint64(g*workers+w))) //nolint:gosec // it has to be repeatable, not secret
 				var mine []Request
 				for range tokens {
-					req := Request{ID: fmt.Sprintf("%d-%d-%d-%d", l.seed, g, w, len(mine)), Gateway: g, Customer: pick(r, l.shares)}
+					req := Request{ID: fmt.Sprintf("%s-%d-%d-%d", l.name, g, w, len(mine)), Gateway: g, Customer: pick(r, l.shares)}
 					l.send(client, url, &req)
 					mine = append(mine, req)
 				}

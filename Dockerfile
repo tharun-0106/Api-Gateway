@@ -27,3 +27,12 @@ FROM gcr.io/distroless/static-debian12:nonroot AS gateway
 COPY --from=build /out/gateway /usr/local/bin/gateway
 EXPOSE 8080 9090
 ENTRYPOINT ["/usr/local/bin/gateway"]
+
+# Only for benchmarks.
+FROM gcr.io/distroless/static-debian12:nonroot AS loadgen
+COPY --from=build /out/loadgen /usr/local/bin/loadgen
+ENTRYPOINT ["/usr/local/bin/loadgen"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS delay
+COPY --from=build /out/delay /usr/local/bin/delay
+ENTRYPOINT ["/usr/local/bin/delay"]
