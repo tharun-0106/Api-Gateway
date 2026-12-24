@@ -6,7 +6,7 @@ GOLANGCI_VERSION := v2.16.0
 EXE := $(shell go env GOEXE)
 # The version is in the file name, so changing the pin installs the new one.
 GOLANGCI := bin/golangci-lint-$(GOLANGCI_VERSION)$(EXE)
-.PHONY: help up down test lint bench chaos
+.PHONY: help up down demo test lint bench chaos
 
 # Settings from .env, when it exists, so the tests reach the Compose databases.
 -include .env
@@ -32,6 +32,9 @@ up: .env ## Build and start the stack, waiting until every service is healthy
 
 down: ## Stop the stack (Postgres data is kept)
 	docker compose down
+
+demo: ## Kill a gateway under load and compare quota with billing (needs `make up`)
+	@bash scripts/demo.sh
 
 # Exported rather than written on the command line, so make does not print it.
 test: export TEST_DATABASE_URL := $(TEST_DATABASE_URL)

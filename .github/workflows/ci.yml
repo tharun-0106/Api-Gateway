@@ -119,6 +119,9 @@ jobs:
           curl -fsS -H "Authorization: Bearer $token" \
             "http://127.0.0.1:9091/admin/customers/$customer/usage" | tee /dev/stderr | grep -q "\"used\":$served,"
       - run: curl -fsS http://127.0.0.1:9091/metrics | grep '^gateway_'
+      - name: The quota holds when a gateway is killed
+        if: matrix.mode == 'simple'
+        run: make demo
       - name: Stopping the gateways gives back every lease
         if: matrix.mode == 'batch'
         run: |
