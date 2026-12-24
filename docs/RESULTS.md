@@ -7,7 +7,7 @@
 make chaos RUNS=20 SEED=1
 ```
 
-- 2026-12-23 15:28 UTC, commit f7ca201, took 25m20s
+- 2026-12-24 15:24 UTC, commit 4ce6e3e, took 21m37s
 - windows/amd64, 8 CPU threads, Docker 29.1.3 with 8 CPUs and 8193212416 bytes of memory; go1.27.4
 - Three gateways with the default settings from `.env.example`, and `QUOTA_ON_REDIS_DOWN=closed`.
   Up to 100 requests/s per gateway, from 32 clients each.
@@ -23,10 +23,10 @@ make chaos RUNS=20 SEED=1
 
 | Mode | Runs | Requests served | Not recorded, or recorded wrongly | Most in one run | Oldest lost request, before the kill | Customers who ran out | Most over a limit | Failed runs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| simple, crash | 20 | 102783 | 1560 (1.518%) | 164 | 1.76 s | 49 of 60 | 32 | 0 |
-| simple, clean | 5 | 12967 | 0 (0.000%) | 0 | - | 13 of 15 | 0 | 0 |
-| batch, crash | 20 | 111384 | 2043 (1.834%) | 257 | 3.94 s | 55 of 60 | 72 | 0 |
-| batch, clean | 5 | 13292 | 0 (0.000%) | 0 | - | 13 of 15 | 0 | 0 |
+| simple, crash | 20 | 114127 | 1775 (1.555%) | 232 | 1.42 s | 57 of 60 | 39 | 0 |
+| simple, clean | 5 | 15310 | 0 (0.000%) | 0 | - | 15 of 15 | 0 | 0 |
+| batch, crash | 20 | 121639 | 1928 (1.585%) | 202 | 2.04 s | 60 of 60 | 58 | 0 |
+| batch, clean | 5 | 15842 | 0 (0.000%) | 0 | - | 15 of 15 | 37 | 0 |
 
 ### Checks
 
@@ -41,10 +41,10 @@ make chaos RUNS=20 SEED=1
 | No request delivered twice | no run |
 | The replay matches Redis | no run |
 
-4171 leases were seen being granted. 29 more were granted just after Redis restarted, before
+4578 leases were seen being granted. 30 more were granted just after Redis restarted, before
 the runner was connected again, so whether there was quota left for those was not checked.
 
-Leases assume that Redis's clock gains less than 2 s in 10 s. The most seen was 1.42 s, and 0 runs
+Leases assume that Redis's clock gains less than 2 s in 10 s. The most seen was 0.25 s, and 0 runs
 were beyond the assumption.
 
 ### Broken on purpose
@@ -53,9 +53,9 @@ The same checks on gateways with a mistake in them. Each has up to three runs to
 
 | Mistake | Runs | Noticed by the check meant for it | Also failed |
 | --- | --- | --- | --- |
-| Sends increments to Postgres instead of cumulative totals | 1 (simple, clean) | yes: billing error within its bound (10) | - |
-| Ignores the local deadline of a lease | 1 (batch, crash) | yes: no request served from a lost lease (27) | - |
-| Reclaims an expired lease without deleting it | 1 (batch, crash) | yes: leased quota matches the live leases (155) | - |
+| Sends increments to Postgres instead of cumulative totals | 1 (simple, clean) | yes: billing error within its bound (9) | - |
+| Ignores the local deadline of a lease | 1 (batch, crash) | yes: no request served from a lost lease (23) | - |
+| Reclaims an expired lease without deleting it | 1 (batch, crash) | yes: leased quota matches the live leases (75) | - |
 
 ### Every run
 
@@ -65,56 +65,56 @@ refused because their quota was used up, of the 3 whose limit is low enough.
 
 | Mode | Kind | Seed | Sent | Served | Recorded | Billing error | Bound | Ran out | Over | Bound | Leases left | Faults |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| simple | crash | 1 | 11016 | 2647 | 2617 | 30 | 89 | 1 | 0 | 0 | 0 | pause redis, kill gateway1, pause postgres, kill gateway2, kill redis, pause redis, kill gateway1 |
-| simple | crash | 2 | 10739 | 5163 | 5108 | 55 | 188 | 3 | 13 | 19 | 0 | kill gateway1, pause redis, kill gateway2, kill redis, pause postgres, pause gateway2, kill gateway1 |
-| simple | crash | 3 | 11081 | 3806 | 3642 | 164 | 830 | 1 | 9 | 9 | 0 | kill gateway1, pause postgres, kill gateway3, pause redis, kill redis, pause redis, kill gateway2 |
-| simple | crash | 4 | 10691 | 5330 | 5297 | 33 | 53 | 3 | 0 | 5 | 0 | kill redis, kill gateway2, pause postgres, kill gateway1, pause redis, pause gateway1, kill gateway3 |
-| simple | crash | 5 | 12066 | 4601 | 4500 | 101 | 344 | 2 | 11 | 88 | 0 | kill gateway1, kill redis, pause postgres, kill gateway3, pause redis, pause redis, kill gateway2 |
-| simple | crash | 6 | 10707 | 6059 | 6003 | 56 | 505 | 3 | 6 | 19 | 0 | pause postgres, kill gateway1, pause redis, kill redis, kill gateway2, pause gateway1, kill gateway3 |
-| simple | crash | 7 | 11612 | 4814 | 4670 | 144 | 362 | 2 | 6 | 53 | 0 | pause redis, kill redis, pause postgres, kill gateway3, kill gateway1, pause redis, kill gateway1 |
-| simple | crash | 8 | 11085 | 6179 | 6048 | 131 | 441 | 3 | 32 | 99 | 0 | kill gateway2, pause postgres, kill gateway1, pause redis, kill redis, pause gateway1, kill gateway3 |
-| simple | crash | 9 | 12070 | 4700 | 4665 | 35 | 144 | 2 | 0 | 13 | 0 | pause postgres, kill redis, pause redis, kill gateway3, kill gateway2, pause redis, kill gateway3 |
-| simple | crash | 10 | 11119 | 5518 | 5487 | 31 | 71 | 3 | 0 | 4 | 0 | kill redis, pause postgres, pause redis, kill gateway3, kill gateway2, pause gateway2, kill gateway3 |
-| simple | crash | 11 | 12104 | 4366 | 4300 | 66 | 250 | 2 | 11 | 172 | 0 | kill gateway3, kill gateway3, pause redis, pause postgres, kill redis, pause redis, kill gateway3 |
-| simple | crash | 12 | 11279 | 5944 | 5792 | 152 | 365 | 3 | 12 | 76 | 0 | pause redis, kill gateway2, kill redis, kill gateway1, pause postgres, pause gateway3, kill gateway2 |
-| simple | crash | 13 | 11087 | 4216 | 4189 | 29 | 181 | 2 | 0 | 21 | 0 | pause postgres, kill redis, pause redis, kill gateway1, kill gateway1, pause redis, kill gateway1 |
-| simple | crash | 14 | 10715 | 6004 | 5938 | 66 | 338 | 3 | 10 | 214 | 0 | kill gateway2, pause postgres, pause redis, kill redis, kill gateway2, pause gateway3, kill gateway2 |
-| simple | crash | 15 | 11569 | 4486 | 4355 | 131 | 286 | 2 | 21 | 87 | 0 | kill gateway3, kill gateway3, kill redis, pause redis, pause postgres, pause redis, kill gateway2 |
-| simple | crash | 16 | 11101 | 6143 | 6107 | 36 | 478 | 3 | 9 | 56 | 0 | pause postgres, kill gateway2, pause redis, kill gateway2, kill redis, pause gateway1, kill gateway3 |
-| simple | crash | 17 | 12405 | 5407 | 5314 | 93 | 497 | 3 | 8 | 253 | 0 | pause postgres, kill gateway1, kill redis, pause redis, kill gateway1, pause redis, kill gateway3 |
-| simple | crash | 18 | 11489 | 6522 | 6464 | 58 | 281 | 3 | 0 | 3 | 0 | pause redis, kill redis, pause postgres, kill gateway3, kill gateway3, pause gateway3, kill gateway2 |
-| simple | crash | 19 | 11759 | 5101 | 4992 | 109 | 709 | 2 | 29 | 255 | 0 | pause redis, kill gateway3, pause postgres, kill gateway1, kill redis, pause redis, kill gateway1 |
-| simple | crash | 20 | 10802 | 5777 | 5737 | 40 | 309 | 3 | 8 | 65 | 0 | kill gateway1, kill redis, kill gateway2, pause redis, pause postgres, pause gateway1, kill gateway2 |
-| simple | clean | 1 | 7042 | 2878 | 2878 | 0 | 0 | 3 | 0 | 0 | 0 | pause redis, stop gateway1, pause postgres, stop gateway2, pause postgres, kill redis |
-| simple | clean | 2 | 5415 | 2136 | 2136 | 0 | 0 | 2 | 0 | 0 | 0 | stop gateway1, pause redis, stop gateway2, kill redis, pause postgres, pause postgres |
-| simple | clean | 3 | 6664 | 3170 | 3170 | 0 | 0 | 3 | 0 | 0 | 0 | stop gateway1, pause postgres, stop gateway3, pause postgres, pause redis, kill redis |
-| simple | clean | 4 | 5648 | 2066 | 2066 | 0 | 0 | 2 | 0 | 7 | 0 | kill redis, pause postgres, stop gateway2, pause postgres, stop gateway1, pause redis |
-| simple | clean | 5 | 5902 | 2717 | 2717 | 0 | 0 | 3 | 0 | 9 | 0 | stop gateway1, kill redis, pause postgres, stop gateway3, pause postgres, pause redis |
-| batch | crash | 1 | 11713 | 5142 | 5059 | 83 | 326 | 3 | 14 | 242 | 0 | pause redis, kill gateway1, pause postgres, kill gateway2, kill redis, pause redis, kill gateway1 |
-| batch | crash | 2 | 11048 | 5956 | 5937 | 19 | 255 | 3 | 2 | 150 | 0 | kill gateway1, pause redis, kill gateway2, kill redis, pause postgres, pause gateway2, kill gateway1 |
-| batch | crash | 3 | 11731 | 5256 | 5148 | 108 | 326 | 3 | 44 | 362 | 0 | kill gateway1, pause postgres, kill gateway3, pause redis, kill redis, pause redis, kill gateway2 |
-| batch | crash | 4 | 11278 | 6236 | 6001 | 235 | 499 | 3 | 42 | 343 | 0 | kill redis, kill gateway2, pause postgres, kill gateway1, pause redis, pause gateway1, kill gateway3 |
-| batch | crash | 5 | 11680 | 5272 | 5168 | 104 | 504 | 3 | 44 | 328 | 0 | kill gateway1, kill redis, pause postgres, kill gateway3, pause redis, pause redis, kill gateway2 |
-| batch | crash | 6 | 11376 | 6391 | 6331 | 60 | 564 | 3 | 20 | 204 | 0 | pause postgres, kill gateway1, pause redis, kill redis, kill gateway2, pause gateway1, kill gateway3 |
-| batch | crash | 7 | 11523 | 5572 | 5466 | 106 | 491 | 3 | 68 | 413 | 0 | pause redis, kill redis, pause postgres, kill gateway3, kill gateway1, pause redis, kill gateway1 |
-| batch | crash | 8 | 11669 | 6510 | 6399 | 111 | 459 | 3 | 32 | 237 | 0 | kill gateway2, pause postgres, kill gateway1, pause redis, kill redis, pause gateway1, kill gateway3 |
-| batch | crash | 9 | 12052 | 5513 | 5469 | 44 | 88 | 2 | 23 | 375 | 0 | pause postgres, kill redis, pause redis, kill gateway3, kill gateway2, pause redis, kill gateway3 |
-| batch | crash | 10 | 11447 | 5802 | 5794 | 8 | 167 | 3 | 8 | 268 | 0 | kill redis, pause postgres, pause redis, kill gateway3, kill gateway2, pause gateway2, kill gateway3 |
-| batch | crash | 11 | 11315 | 4515 | 4413 | 102 | 239 | 3 | 72 | 441 | 0 | kill gateway3, kill gateway3, pause redis, pause postgres, kill redis, pause redis, kill gateway3 |
-| batch | crash | 12 | 10931 | 6043 | 5924 | 125 | 339 | 3 | 45 | 263 | 0 | pause redis, kill gateway2, kill redis, kill gateway1, pause postgres, pause gateway3, kill gateway2 |
-| batch | crash | 13 | 12078 | 5250 | 5228 | 22 | 159 | 3 | 0 | 278 | 0 | pause postgres, kill redis, pause redis, kill gateway1, kill gateway1, pause redis, kill gateway1 |
-| batch | crash | 14 | 10906 | 5640 | 5587 | 57 | 344 | 3 | 24 | 413 | 0 | kill gateway2, pause postgres, pause redis, kill redis, kill gateway2, pause gateway3, kill gateway2 |
-| batch | crash | 15 | 11398 | 4869 | 4764 | 105 | 253 | 2 | 19 | 191 | 0 | kill gateway3, kill gateway3, kill redis, pause redis, pause postgres, pause redis, kill gateway2 |
-| batch | crash | 16 | 11942 | 6240 | 5983 | 257 | 463 | 3 | 55 | 306 | 0 | pause postgres, kill gateway2, pause redis, kill gateway2, kill redis, pause gateway1, kill gateway3 |
-| batch | crash | 17 | 11568 | 4814 | 4664 | 150 | 558 | 2 | 38 | 492 | 0 | pause postgres, kill gateway1, kill redis, pause redis, kill gateway1, pause redis, kill gateway3 |
-| batch | crash | 18 | 11411 | 5911 | 5710 | 201 | 448 | 3 | 53 | 436 | 0 | pause redis, kill redis, pause postgres, kill gateway3, kill gateway3, pause gateway3, kill gateway2 |
-| batch | crash | 19 | 11438 | 4482 | 4427 | 55 | 594 | 1 | 29 | 319 | 0 | pause redis, kill gateway3, pause postgres, kill gateway1, kill redis, pause redis, kill gateway1 |
-| batch | crash | 20 | 11942 | 5970 | 5879 | 91 | 281 | 3 | 26 | 278 | 0 | kill gateway1, kill redis, kill gateway2, pause redis, pause postgres, pause gateway1, kill gateway2 |
-| batch | clean | 1 | 7996 | 2758 | 2758 | 0 | 0 | 3 | 0 | 7 | 0 | pause redis, stop gateway1, pause postgres, stop gateway2, pause postgres, kill redis |
-| batch | clean | 2 | 5910 | 2320 | 2320 | 0 | 0 | 2 | 0 | 0 | 0 | stop gateway1, pause redis, stop gateway2, kill redis, pause postgres, pause postgres |
-| batch | clean | 3 | 6996 | 3300 | 3300 | 0 | 0 | 3 | 0 | 0 | 0 | stop gateway1, pause postgres, stop gateway3, pause postgres, pause redis, kill redis |
-| batch | clean | 4 | 6524 | 2482 | 2482 | 0 | 0 | 3 | 0 | 117 | 0 | kill redis, pause postgres, stop gateway2, pause postgres, stop gateway1, pause redis |
-| batch | clean | 5 | 5335 | 2432 | 2432 | 0 | 0 | 2 | 0 | 77 | 0 | stop gateway1, kill redis, pause postgres, stop gateway3, pause postgres, pause redis |
+| simple | crash | 1 | 11851 | 5045 | 4935 | 110 | 276 | 3 | 23 | 86 | 0 | pause redis, kill gateway1, pause postgres, kill gateway2, kill redis, pause redis, kill gateway1 |
+| simple | crash | 2 | 10630 | 5892 | 5867 | 25 | 216 | 3 | 3 | 51 | 0 | kill gateway1, pause redis, kill gateway2, kill redis, pause postgres, pause gateway2, kill gateway1 |
+| simple | crash | 3 | 11542 | 4989 | 4898 | 91 | 370 | 3 | 17 | 17 | 0 | kill gateway1, pause postgres, kill gateway3, pause redis, kill redis, pause redis, kill gateway2 |
+| simple | crash | 4 | 11124 | 6244 | 6012 | 232 | 531 | 3 | 0 | 6 | 0 | kill redis, kill gateway2, pause postgres, kill gateway1, pause redis, pause gateway1, kill gateway3 |
+| simple | crash | 5 | 11542 | 5133 | 5068 | 65 | 453 | 3 | 3 | 67 | 0 | kill gateway1, kill redis, pause postgres, kill gateway3, pause redis, pause redis, kill gateway2 |
+| simple | crash | 6 | 11085 | 6406 | 6355 | 51 | 494 | 3 | 10 | 35 | 0 | pause postgres, kill gateway1, pause redis, kill redis, kill gateway2, pause gateway1, kill gateway3 |
+| simple | crash | 7 | 11337 | 5509 | 5462 | 47 | 567 | 3 | 0 | 5 | 0 | pause redis, kill redis, pause postgres, kill gateway3, kill gateway1, pause redis, kill gateway1 |
+| simple | crash | 8 | 11287 | 6614 | 6460 | 154 | 463 | 3 | 30 | 92 | 0 | kill gateway2, pause postgres, kill gateway1, pause redis, kill redis, pause gateway1, kill gateway3 |
+| simple | crash | 9 | 11644 | 5572 | 5546 | 26 | 87 | 2 | 0 | 23 | 0 | pause postgres, kill redis, pause redis, kill gateway3, kill gateway2, pause redis, kill gateway3 |
+| simple | crash | 10 | 10904 | 5783 | 5740 | 43 | 100 | 3 | 0 | 6 | 0 | kill redis, pause postgres, pause redis, kill gateway3, kill gateway2, pause gateway2, kill gateway3 |
+| simple | crash | 11 | 11361 | 4817 | 4716 | 101 | 243 | 3 | 17 | 135 | 0 | kill gateway3, kill gateway3, pause redis, pause postgres, kill redis, pause redis, kill gateway3 |
+| simple | crash | 12 | 11025 | 6245 | 6120 | 125 | 338 | 3 | 22 | 80 | 0 | pause redis, kill gateway2, kill redis, kill gateway1, pause postgres, pause gateway3, kill gateway2 |
+| simple | crash | 13 | 11475 | 5101 | 4980 | 121 | 163 | 3 | 0 | 25 | 0 | pause postgres, kill redis, pause redis, kill gateway1, kill gateway1, pause redis, kill gateway1 |
+| simple | crash | 14 | 10609 | 6281 | 6197 | 84 | 416 | 3 | 14 | 218 | 0 | kill gateway2, pause postgres, pause redis, kill redis, kill gateway2, pause gateway3, kill gateway2 |
+| simple | crash | 15 | 11057 | 4573 | 4439 | 134 | 292 | 2 | 17 | 82 | 0 | kill gateway3, kill gateway3, kill redis, pause redis, pause postgres, pause redis, kill gateway2 |
+| simple | crash | 16 | 10759 | 6297 | 6284 | 13 | 468 | 3 | 1 | 1 | 0 | pause postgres, kill gateway2, pause redis, kill gateway2, kill redis, pause gateway1, kill gateway3 |
+| simple | crash | 17 | 11993 | 5622 | 5465 | 157 | 442 | 3 | 14 | 304 | 0 | pause postgres, kill gateway1, kill redis, pause redis, kill gateway1, pause redis, kill gateway3 |
+| simple | crash | 18 | 11137 | 6552 | 6524 | 28 | 250 | 3 | 0 | 7 | 0 | pause redis, kill redis, pause postgres, kill gateway3, kill gateway3, pause gateway3, kill gateway2 |
+| simple | crash | 19 | 11765 | 5324 | 5191 | 133 | 744 | 2 | 39 | 267 | 0 | pause redis, kill gateway3, pause postgres, kill gateway1, kill redis, pause redis, kill gateway1 |
+| simple | crash | 20 | 11117 | 6128 | 6093 | 35 | 296 | 3 | 5 | 5 | 0 | kill gateway1, kill redis, kill gateway2, pause redis, pause postgres, pause gateway1, kill gateway2 |
+| simple | clean | 1 | 6143 | 2989 | 2989 | 0 | 0 | 3 | 0 | 0 | 0 | pause redis, stop gateway1, pause postgres, stop gateway2, pause postgres, kill redis |
+| simple | clean | 2 | 6179 | 3016 | 3016 | 0 | 0 | 3 | 0 | 0 | 0 | stop gateway1, pause redis, stop gateway2, kill redis, pause postgres, pause postgres |
+| simple | clean | 3 | 6679 | 3560 | 3560 | 0 | 0 | 3 | 0 | 0 | 0 | stop gateway1, pause postgres, stop gateway3, pause postgres, pause redis, kill redis |
+| simple | clean | 4 | 5497 | 2665 | 2665 | 0 | 0 | 3 | 0 | 8 | 0 | kill redis, pause postgres, stop gateway2, pause postgres, stop gateway1, pause redis |
+| simple | clean | 5 | 5952 | 3080 | 3080 | 0 | 0 | 3 | 0 | 9 | 0 | stop gateway1, kill redis, pause postgres, stop gateway3, pause postgres, pause redis |
+| batch | crash | 1 | 11653 | 5476 | 5342 | 134 | 315 | 3 | 34 | 238 | 0 | pause redis, kill gateway1, pause postgres, kill gateway2, kill redis, pause redis, kill gateway1 |
+| batch | crash | 2 | 11057 | 6223 | 6188 | 35 | 249 | 3 | 3 | 176 | 0 | kill gateway1, pause redis, kill gateway2, kill redis, pause postgres, pause gateway2, kill gateway1 |
+| batch | crash | 3 | 11635 | 5482 | 5364 | 118 | 333 | 3 | 25 | 254 | 0 | kill gateway1, pause postgres, kill gateway3, pause redis, kill redis, pause redis, kill gateway2 |
+| batch | crash | 4 | 11155 | 6397 | 6195 | 202 | 486 | 3 | 24 | 329 | 0 | kill redis, kill gateway2, pause postgres, kill gateway1, pause redis, pause gateway1, kill gateway3 |
+| batch | crash | 5 | 11754 | 5607 | 5556 | 51 | 504 | 3 | 36 | 198 | 0 | kill gateway1, kill redis, pause postgres, kill gateway3, pause redis, pause redis, kill gateway2 |
+| batch | crash | 6 | 11170 | 6588 | 6491 | 97 | 534 | 3 | 17 | 240 | 0 | pause postgres, kill gateway1, pause redis, kill redis, kill gateway2, pause gateway1, kill gateway3 |
+| batch | crash | 7 | 11250 | 5911 | 5829 | 82 | 667 | 3 | 14 | 245 | 0 | pause redis, kill redis, pause postgres, kill gateway3, kill gateway1, pause redis, kill gateway1 |
+| batch | crash | 8 | 11190 | 6814 | 6722 | 92 | 446 | 3 | 39 | 427 | 0 | kill gateway2, pause postgres, kill gateway1, pause redis, kill redis, pause gateway1, kill gateway3 |
+| batch | crash | 9 | 11667 | 6064 | 5985 | 79 | 167 | 3 | 58 | 466 | 0 | pause postgres, kill redis, pause redis, kill gateway3, kill gateway2, pause redis, kill gateway3 |
+| batch | crash | 10 | 10874 | 5938 | 5910 | 28 | 206 | 3 | 5 | 278 | 0 | kill redis, pause postgres, pause redis, kill gateway3, kill gateway2, pause gateway2, kill gateway3 |
+| batch | crash | 11 | 11494 | 5475 | 5329 | 146 | 253 | 3 | 47 | 422 | 0 | kill gateway3, kill gateway3, pause redis, pause postgres, kill redis, pause redis, kill gateway3 |
+| batch | crash | 12 | 11111 | 6275 | 6226 | 49 | 340 | 3 | 11 | 297 | 0 | pause redis, kill gateway2, kill redis, kill gateway1, pause postgres, pause gateway3, kill gateway2 |
+| batch | crash | 13 | 11649 | 5506 | 5364 | 142 | 165 | 3 | 26 | 526 | 0 | pause postgres, kill redis, pause redis, kill gateway1, kill gateway1, pause redis, kill gateway1 |
+| batch | crash | 14 | 10747 | 6518 | 6420 | 98 | 448 | 3 | 32 | 396 | 0 | kill gateway2, pause postgres, pause redis, kill redis, kill gateway2, pause gateway3, kill gateway2 |
+| batch | crash | 15 | 11794 | 5526 | 5423 | 103 | 240 | 3 | 16 | 323 | 0 | kill gateway3, kill gateway3, kill redis, pause redis, pause postgres, pause redis, kill gateway2 |
+| batch | crash | 16 | 10941 | 6554 | 6508 | 46 | 454 | 3 | 12 | 40 | 0 | pause postgres, kill gateway2, pause redis, kill gateway2, kill redis, pause gateway1, kill gateway3 |
+| batch | crash | 17 | 11930 | 6144 | 5978 | 166 | 433 | 3 | 53 | 482 | 0 | pause postgres, kill gateway1, kill redis, pause redis, kill gateway1, pause redis, kill gateway3 |
+| batch | crash | 18 | 11226 | 6781 | 6700 | 81 | 342 | 3 | 43 | 237 | 0 | pause redis, kill redis, pause postgres, kill gateway3, kill gateway3, pause gateway3, kill gateway2 |
+| batch | crash | 19 | 11607 | 5917 | 5801 | 116 | 702 | 3 | 47 | 411 | 0 | pause redis, kill gateway3, pause postgres, kill gateway1, kill redis, pause redis, kill gateway1 |
+| batch | crash | 20 | 11209 | 6443 | 6380 | 63 | 323 | 3 | 29 | 206 | 0 | kill gateway1, kill redis, kill gateway2, pause redis, pause postgres, pause gateway1, kill gateway2 |
+| batch | clean | 1 | 5776 | 3149 | 3149 | 0 | 0 | 3 | 0 | 0 | 0 | pause redis, stop gateway1, pause postgres, stop gateway2, pause postgres, kill redis |
+| batch | clean | 2 | 6185 | 3128 | 3128 | 0 | 0 | 3 | 8 | 129 | 0 | stop gateway1, pause redis, stop gateway2, kill redis, pause postgres, pause postgres |
+| batch | clean | 3 | 6728 | 3613 | 3613 | 0 | 0 | 3 | 0 | 0 | 0 | stop gateway1, pause postgres, stop gateway3, pause postgres, pause redis, kill redis |
+| batch | clean | 4 | 5651 | 2638 | 2638 | 0 | 0 | 3 | 0 | 101 | 0 | kill redis, pause postgres, stop gateway2, pause postgres, stop gateway1, pause redis |
+| batch | clean | 5 | 6043 | 3314 | 3314 | 0 | 0 | 3 | 37 | 120 | 0 | stop gateway1, kill redis, pause postgres, stop gateway3, pause postgres, pause redis |
 <!-- end of crash tests -->
 
 <!-- benchmarks: written by make bench, do not edit -->

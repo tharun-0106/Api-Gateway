@@ -329,10 +329,10 @@ Results of `make chaos RUNS=20 SEED=1`, on one laptop, from [docs/RESULTS.md](do
 
 | Mode, runs | Served | Billing error | Most over a limit, one customer |
 | --- | ---: | ---: | ---: |
-| Simple, 20 with crashes | 102,783 | 1,560 (1.518%) | 32 requests |
-| Batch, 20 with crashes | 111,384 | 2,043 (1.834%) | 72 requests |
-| Simple, 5 with clean stops only | 12,967 | 0 | 0 |
-| Batch, 5 with clean stops only | 13,292 | 0 | 0 |
+| Simple, 20 with crashes | 114,127 | 1,775 (1.555%) | 39 requests |
+| Batch, 20 with crashes | 121,639 | 1,928 (1.585%) | 58 requests |
+| Simple, 5 with clean stops only | 15,310 | 0 | 0 |
+| Batch, 5 with clean stops only | 15,842 | 0 | 37 requests |
 
 - Every error was within the bound for its run, and all three broken gateways were noticed.
 - The percentages are high because each of these runs kills a gateway three times in about
@@ -340,6 +340,9 @@ Results of `make chaos RUNS=20 SEED=1`, on one laptop, from [docs/RESULTS.md](do
   more if Postgres is away at that moment.
 - Batch mode goes further over the limit than simple mode, as designed: a crashed gateway's
   unused quota is given back, and Redis cannot know how much of it was used.
+- The 37 requests came without a gateway crash: Redis is killed in the clean runs too. It then
+  forgets the quota that gateways had borrowed, and what they had used of it in the last moments
+  is not in Postgres yet. The bill was still exact.
 - The bounds for batch mode are wide. They assume that all quota lent to a crashed gateway
   was used, and the real excess was well below that.
 - These runs do not compare speed.
